@@ -6,8 +6,15 @@ It uses your local OpenSSH configuration and installs nothing on remote hosts.
 
 ## Get started
 
-You need Rust/Cargo and OpenSSH locally, and SSH access to your Arch hosts.
-From this repository:
+On Arch Linux, install the build tools and OpenSSH:
+
+```sh
+sudo pacman -S --needed git rust gcc openssh
+git clone https://github.com/kamilomelo/fleetty.git
+cd fleetty
+```
+
+From the checkout:
 
 ```sh
 cargo install --path . --root "$HOME/.local" --locked
@@ -19,6 +26,12 @@ if dependencies are cached; use `--force` when reinstalling after a code change.
 The menu can create and edit
 `~/.config/fleetty/inventory.toml` (or `$XDG_CONFIG_HOME/fleetty/inventory.toml`).
 You can also run `fleetty /path/to/inventory.toml` to skip the home menu.
+
+For recovery, restore your real inventory from a private backup or rebuild it
+using `inventory.example.toml`. Restore or reissue the SSH credentials needed
+for your hosts, and restore or reverify their host keys. The example inventory
+does not contain your fleet's addresses or accounts. To use **Edit inventory**,
+set `VISUAL` or `EDITOR` to an installed editor, or install `nano` or `vi`.
 
 ## Inventory
 

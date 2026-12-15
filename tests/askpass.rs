@@ -9,13 +9,7 @@ use std::{
 fn password_prompt_uses_local_socket_and_rejects_other_prompts() {
     let dir = tempfile::tempdir().unwrap();
     let helper = dir.path().join("ssh-askpass");
-    let binary = std::env::current_exe()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join("fleetty");
+    let binary = env!("CARGO_BIN_EXE_fleetty");
     symlink(binary, &helper).unwrap();
     let socket = dir.path().join("socket");
     let listener = UnixListener::bind(&socket).unwrap();

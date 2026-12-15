@@ -8,13 +8,7 @@ fn run_with_inventory(inventory_text: &str, choices: &str) -> std::process::Outp
     let dir = tempfile::tempdir().unwrap();
     let inventory = dir.path().join("inventory.toml");
     fs::write(&inventory, inventory_text).unwrap();
-    let binary = std::env::current_exe()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join("fleetty");
+    let binary = env!("CARGO_BIN_EXE_fleetty");
     let mut child = Command::new(binary)
         .arg(inventory)
         .env("TERM", "xterm")

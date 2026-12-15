@@ -9,13 +9,7 @@ use std::{
 fn bare_command_opens_menu_and_creates_private_inventory_for_editing() {
     let home = tempfile::tempdir().unwrap();
     let config = home.path().join("config");
-    let binary = std::env::current_exe()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join("fleetty");
+    let binary = env!("CARGO_BIN_EXE_fleetty");
     let mut child = Command::new(binary)
         .env("XDG_CONFIG_HOME", &config)
         .env("TERM", "xterm")
@@ -54,13 +48,7 @@ fn bare_command_opens_menu_and_creates_private_inventory_for_editing() {
 
 #[test]
 fn linux_console_uses_ascii_banner() {
-    let binary = std::env::current_exe()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join("fleetty");
+    let binary = env!("CARGO_BIN_EXE_fleetty");
     let config = tempfile::tempdir().unwrap();
     let mut child = Command::new(binary)
         .env("XDG_CONFIG_HOME", config.path())
