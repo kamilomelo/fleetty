@@ -4,6 +4,8 @@ mod inventory;
 #[rustfmt::skip] // Keep the copied kartouche template's code region easy to update upstream.
 #[allow(clippy::needless_borrow)] // Upstream template uses this borrow; leave its code region intact.
 mod kartouche;
+mod known_hosts;
+mod picker;
 mod results;
 mod routines;
 mod ssh;
@@ -34,10 +36,26 @@ fn main() {
 }
 
 fn run() -> Result<(), String> {
+    const USAGE: &str = "usage: fleetty [inventory.toml]\n       fleetty --import-host-keys <verified-known-hosts> [inventory.toml]";
     let mut args = env::args_os().skip(1);
     let explicit = args.next();
+    if explicit
+        .as_deref()
+        .is_some_and(|arg| arg == "--import-host-keys")
+    {
+        let source = args.next().ok_or(USAGE)?;
+        let inventory = args.next();
+        if args.next().is_some() {
+            return Err(USAGE.into());
+        }
+        let inventory = match inventory {
+            Some(path) => path.into(),
+            None => default_inventory_path()?,
+        };
+        return known_hosts::import(Path::new(&source), &inventory);
+    }
     if args.next().is_some() {
-        return Err("usage: fleetty [inventory.toml]".into());
+        return Err(USAGE.into());
     }
     kartouche::banner(None);
     if let Some(path) = explicit {
@@ -46,7 +64,7 @@ fn run() -> Result<(), String> {
     let path = default_inventory_path()?;
     loop {
         println!("Inventory: {}", path.display());
-        match pretty_menu("Fleetty", &["Run routines", "Edit inventory", "Exit"])? {
+        match pretty_menu("Fleetty", &["Run routines", "Edit inventory", "Exit"], None)? {
             1 => return run_inventory(&path),
             2 => edit_inventory(&path)?,
             3 => return Ok(()),

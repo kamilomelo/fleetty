@@ -1,2 +1,4 @@
 /target/
 /inventory.toml
+/inventory.known_hosts
+/inventory.verified-host-keys

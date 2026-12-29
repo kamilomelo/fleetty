@@ -33,8 +33,15 @@ fn colorize(text: &str, color: Color, enabled: bool) -> String {
     }
 }
 
-fn colors_enabled() -> bool {
+pub(crate) fn colors_enabled() -> bool {
     env::var_os("NO_COLOR").is_none() && env::var("TERM").ok().as_deref() != Some("dumb")
+}
+
+pub(crate) fn interactive() -> bool {
+    io::stdin().is_terminal()
+        && io::stdout().is_terminal()
+        && io::stderr().is_terminal()
+        && env::var("TERM").as_deref() != Ok("dumb")
 }
 
 pub(crate) fn stdout_color(text: &str, color: Color) -> String {
@@ -53,7 +60,7 @@ fn menu_marks() -> (&'static str, &'static str) {
     }
 }
 
-fn menu_title(title: &str) {
+pub(crate) fn menu_title(title: &str) {
     println!("\n{}", kartouche::render_title(title, "", Stream::Stdout));
 }
 
@@ -65,12 +72,22 @@ fn menu_choice(prompt: &str) -> Result<String, String> {
     ask(&format!("{} {prompt}: ", menu_marks().1))
 }
 
-pub(crate) fn pretty_menu(title: &str, options: &[&str]) -> Result<usize, String> {
+pub(crate) fn pretty_menu(
+    title: &str,
+    options: &[&str],
+    default: Option<usize>,
+) -> Result<usize, String> {
     menu_title(title);
     for (i, option) in options.iter().enumerate() {
         menu_option(i + 1, option);
     }
-    let input = menu_choice("Choice")?;
+    let label = default.map_or_else(|| "Choice".into(), |choice| format!("Choice [{choice}]"));
+    let input = menu_choice(&label)?;
+    if input.is_empty()
+        && let Some(default) = default
+    {
+        return Ok(default);
+    }
     parse_menu_choice(&input, options.len())
 }
 
@@ -79,7 +96,7 @@ fn pretty_confirm(prompt: &str) -> Result<bool, String> {
     Ok(menu_choice("[y/N]")?.eq_ignore_ascii_case("y"))
 }
 
-pub(crate) fn select_hosts(hosts: &[Host]) -> Result<Vec<&Host>, String> {
+pub(crate) fn group_names(hosts: &[Host]) -> Vec<&str> {
     let mut groups: Vec<&str> = hosts
         .iter()
         .flat_map(|h| h.groups.iter().map(String::as_str))
@@ -90,6 +107,11 @@ pub(crate) fn select_hosts(hosts: &[Host]) -> Result<Vec<&Host>, String> {
             .then_with(|| a.cmp(b))
     });
     groups.dedup();
+    groups
+}
+
+pub(crate) fn select_hosts(hosts: &[Host]) -> Result<Vec<&Host>, String> {
+    let groups = group_names(hosts);
     let individual_option = groups.len() + 2;
     menu_title("Select hosts");
     menu_option(1, "all");
@@ -258,6 +280,11 @@ pub(crate) fn ask(prompt: &str) -> Result<String, String> {
 
 pub(crate) fn confirm(prompt: &str) -> Result<bool, String> {
     Ok(ask(&format!("{prompt} [y/N]: "))?.eq_ignore_ascii_case("y"))
+}
+
+pub(crate) fn confirm_default_yes(prompt: &str) -> Result<bool, String> {
+    let input = ask(&format!("{prompt} [Y/n]: "))?;
+    Ok(input.is_empty() || input.eq_ignore_ascii_case("y"))
 }
 
 #[cfg(test)]

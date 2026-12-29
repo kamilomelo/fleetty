@@ -26,6 +26,7 @@ pub(crate) struct MachineEntry {
     users: Usernames,
     #[serde(default)]
     disabled: bool,
+    preselect: Option<bool>,
 }
 
 impl Entry {
@@ -62,6 +63,7 @@ pub(crate) struct Host {
     pub(crate) groups: Vec<String>,
     pub(crate) priority: bool,
     pub(crate) personal: bool,
+    pub(crate) preselect: bool,
 }
 
 impl Host {
@@ -150,11 +152,23 @@ pub(crate) fn edit_inventory(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+pub(crate) fn load_hosts(path: &Path) -> Result<Vec<Host>, String> {
+    let text = fs::read_to_string(path).map_err(|e| {
+        format!(
+            "{}: {e}. Choose Edit inventory from the menu to create it",
+            path.display()
+        )
+    })?;
+    let inventory: Inventory = toml::from_str(&text).map_err(|e| e.to_string())?;
+    build_hosts(&inventory)
+}
+
 pub(crate) fn build_hosts(inventory: &Inventory) -> Result<Vec<Host>, String> {
     let mut hosts: Vec<Host> = Vec::new();
     let mut by_target: HashMap<(IpAddr, String), usize> = HashMap::new();
     let mut by_machine: HashMap<IpAddr, Vec<String>> = HashMap::new();
     let mut disabled_ips = HashSet::new();
+    let mut unchecked_ips = HashSet::new();
     for (group, entries) in inventory {
         if group.trim().is_empty() || matches!(group.as_str(), "_" | "-") || entries.is_empty() {
             return Err(format!("empty group name or group with no hosts: {group}"));
@@ -170,6 +184,9 @@ pub(crate) fn build_hosts(inventory: &Inventory) -> Result<Vec<Host>, String> {
                 }
                 if machine.disabled {
                     disabled_ips.insert(ip);
+                }
+                if machine.preselect == Some(false) {
+                    unchecked_ips.insert(ip);
                 }
             }
             let mut fallback_ips = Vec::new();
@@ -220,6 +237,7 @@ pub(crate) fn build_hosts(inventory: &Inventory) -> Result<Vec<Host>, String> {
                         groups: vec![group.clone()],
                         priority: false,
                         personal: false,
+                        preselect: true,
                     });
                 }
             }
@@ -240,8 +258,9 @@ pub(crate) fn build_hosts(inventory: &Inventory) -> Result<Vec<Host>, String> {
         }
     }
     for host in &mut hosts {
-        host.fallback_ips =
-            by_machine[&host.address.parse::<IpAddr>().expect("validated IP")].clone();
+        let ip = host.address.parse::<IpAddr>().expect("validated IP");
+        host.fallback_ips = by_machine[&ip].clone();
+        host.preselect = !unchecked_ips.contains(&ip);
     }
     if hosts.is_empty() {
         return Err("inventory has no hosts".into());

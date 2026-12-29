@@ -113,7 +113,7 @@ pub(crate) fn report_attention(results: &[(String, ResultKind)]) -> Result<(), S
         eprintln!(
             "{}",
             stderr_color(
-                &format!("Warning: {pending} updated personal machine(s) still need a reboot."),
+                &format!("Warning: {pending} updated machine(s) still need a reboot."),
                 Color::Yellow
             )
         );

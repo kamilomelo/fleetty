@@ -4,7 +4,7 @@ use crate::{
     inventory::Host,
     results::ResultKind,
     ssh::{boot_id, detect_aur, preflight, shutdown, sized_interactive_command, ssh},
-    ui::{Color, confirm, menu, stderr_color, stdout_color},
+    ui::{Color, confirm, menu, pretty_menu, stderr_color, stdout_color},
 };
 use std::{
     io::{self, Read, Write},
@@ -327,10 +327,7 @@ pub(crate) fn update(
         match interactive_update(host, aur, auth, sudo_auth, reboot) {
             Ok(UpdateAttempt::RebootRequested) => break,
             Ok(UpdateAttempt::RebootPending) => {
-                println!(
-                    "{}: packages updated; reboot pending (personal machine).",
-                    host.target()
-                );
+                println!("{}: packages updated; reboot pending.", host.target());
                 return Ok(UpdateOutcome::Complete(ResultKind::RebootPending));
             }
             Ok(UpdateAttempt::NoChanges) => {
@@ -362,7 +359,7 @@ pub(crate) fn update(
                 Color::Red
             )
         );
-        match menu(
+        match pretty_menu(
             "Next step",
             &[
                 "Retry update",
@@ -371,6 +368,7 @@ pub(crate) fn update(
                 "Leave machine on and continue (flag update as failed)",
                 "Shut down this host and continue",
             ],
+            Some(1),
         )? {
             1 => continue,
             2 => {

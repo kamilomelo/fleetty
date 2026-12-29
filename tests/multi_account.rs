@@ -1,6 +1,7 @@
 use std::{
     fs,
     io::Write,
+    os::unix::process::CommandExt,
     process::{Command, Stdio},
 };
 
@@ -9,15 +10,24 @@ fn run_with_inventory(inventory_text: &str, choices: &str) -> std::process::Outp
     let inventory = dir.path().join("inventory.toml");
     fs::write(&inventory, inventory_text).unwrap();
     let binary = env!("CARGO_BIN_EXE_fleetty");
-    let mut child = Command::new(binary)
+    let mut command = Command::new(binary);
+    command
         .arg(inventory)
         .env("TERM", "xterm")
         .env("NO_COLOR", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+        .stderr(Stdio::piped());
+    // A confirmed run must fail at the password prompt, even from a real terminal.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = command.spawn().unwrap();
     child
         .stdin
         .take()
@@ -70,7 +80,6 @@ fn disabled_machine_is_absent_from_all_groups_and_individual_selection() {
         assert!(!text.contains("192.0.2.1"), "{text}");
         assert!(!text.contains("192.0.2.2"), "{text}");
         assert!(!text.contains("group: paused"), "{text}");
-        assert!(!text.contains("Trust the first SSH host key"), "{text}");
     }
 }
 
@@ -86,12 +95,45 @@ fn all_disabled_inventory_stops_before_selection_or_ssh() {
 }
 
 #[test]
+fn enter_selects_and_confirms_read_only_checks() {
+    let inventory = "[servers]\n\"192.0.2.1\" = \"admin\"\n";
+    let output = run_with_inventory(inventory, "1\n\n\n");
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("Choice [1]:"));
+    assert!(text.contains("Start read-only checks [Y/n]"));
+    assert!(!text.contains("Trust the first SSH host key"));
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("a local terminal is required for the password")
+    );
+
+    let output = run_with_inventory(inventory, "1\n\nn\n");
+    assert!(output.status.success());
+}
+
+#[test]
+fn enter_declines_other_routine_confirmations() {
+    let inventory = "[servers]\n\"192.0.2.1\" = \"admin\"\n";
+    for (routine, prompt) in [
+        (2, "Update the selected hosts"),
+        (3, "Continue to reboot confirmation"),
+        (4, "Continue to shutdown confirmation"),
+        (5, "Continue to command entry"),
+    ] {
+        let output = run_with_inventory(inventory, &format!("1\n{routine}\n\n"));
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(output.status.success(), "{text}");
+        assert!(text.contains(&format!("{prompt} [y/N]")), "{text}");
+    }
+}
+
+#[test]
 fn declining_reboot_confirmation_stops_before_any_ssh() {
     let output = run_with_inventory("[servers]\n\"192.0.2.1\" = \"admin\"\n", "1\n3\ny\nn\n");
     assert!(output.status.success());
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(text.contains("Reboot ALL selected hosts now (interrupts running work) [y/N]"));
-    assert!(!text.contains("Trust the first SSH host key"));
 }
 
 #[test]

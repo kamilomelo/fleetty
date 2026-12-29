@@ -2,13 +2,15 @@ use crate::{
     aur::Aur,
     auth::{self, Auth},
     inventory::Host,
+    known_hosts::{self, inventory_known_hosts},
     results::ResultKind,
-    ui::{Color, confirm, stdout_color},
+    ui::{Color, confirm, interactive, stdout_color},
 };
 use std::{
     collections::HashMap,
     io::{self, Read, Write},
     os::fd::AsRawFd,
+    path::Path,
     process::{Command, ExitStatus, Output, Stdio},
     sync::Arc,
     thread,
@@ -30,32 +32,22 @@ pub(crate) struct Credentials {
     pub(crate) shared: Arc<Auth>,
     pub(crate) alternate: HashMap<String, Arc<Auth>>,
     pub(crate) sudo_alternate: HashMap<String, Arc<Auth>>,
-    // Retain the private host-key directory until all SSH work is complete.
-    host_keys: Option<tempfile::TempDir>,
 }
 
 impl Credentials {
-    pub(crate) fn prompt(trust_current_keys: bool) -> Result<Self, String> {
-        let host_keys = if trust_current_keys {
-            Some(tempfile::tempdir().map_err(|e| e.to_string())?)
-        } else {
-            None
-        };
-        let mut shared = Auth::prompt()?;
-        shared
-            .use_temporary_host_keys(host_keys.as_ref().map(|dir| dir.path().join("known_hosts")));
+    pub(crate) fn prompt(inventory: &Path) -> Result<Self, String> {
+        let known_hosts = inventory_known_hosts(inventory)?;
+        if let Some(path) = &known_hosts {
+            println!("SSH known hosts: {}", path.display());
+        }
         Ok(Self {
-            shared: Arc::new(shared),
+            shared: Arc::new(Auth::prompt()?.with_host_key_files(
+                known_hosts,
+                Some(inventory.with_extension("verified-host-keys")),
+            )),
             alternate: HashMap::new(),
             sudo_alternate: HashMap::new(),
-            host_keys,
         })
-    }
-
-    fn host_keys_path(&self) -> Option<std::path::PathBuf> {
-        self.host_keys
-            .as_ref()
-            .map(|dir| dir.path().join("known_hosts"))
     }
 
     pub(crate) fn for_host(&self, host: &Host) -> Arc<Auth> {
@@ -84,6 +76,17 @@ pub(crate) fn ssh(host: &Host, remote: &str, interactive: bool, auth: &Auth) -> 
 }
 
 fn ssh_at(host: &Host, remote: &str, interactive: bool, auth: &Auth, address: &str) -> Command {
+    ssh_with_policy(host, remote, interactive, auth, address, false)
+}
+
+fn ssh_with_policy(
+    host: &Host,
+    remote: &str,
+    interactive: bool,
+    auth: &Auth,
+    address: &str,
+    strict: bool,
+) -> Command {
     let mut cmd = Command::new("ssh");
     cmd.args([
         "-o",
@@ -93,15 +96,17 @@ fn ssh_at(host: &Host, remote: &str, interactive: bool, auth: &Auth, address: &s
         "-o",
         "NumberOfPasswordPrompts=1",
     ]);
-    if let Some(path) = auth.temporary_host_keys() {
-        cmd.arg("-o")
-            .arg(format!("UserKnownHostsFile={}", path.display()))
-            .arg("-o")
-            .arg("GlobalKnownHostsFile=/dev/null")
-            .arg("-o")
-            .arg("StrictHostKeyChecking=accept-new")
-            .arg("-o")
-            .arg("UpdateHostKeys=no");
+    if strict || auth.known_hosts().is_some() {
+        cmd.args(["-o", "StrictHostKeyChecking=yes", "-o", "ControlPath=none"]);
+    }
+    if let Some(path) = auth.known_hosts() {
+        // OpenSSH expands the variable as a single path after parsing the option.
+        cmd.env("FLEETTY_KNOWN_HOSTS", path).args([
+            "-o",
+            "UserKnownHostsFile=${FLEETTY_KNOWN_HOSTS}",
+            "-o",
+            "UpdateHostKeys=no",
+        ]);
     }
     if interactive {
         cmd.arg("-tt");
@@ -322,11 +327,39 @@ fn authentication_failed(code: Option<i32>, stderr: &str) -> bool {
         && !stderr.contains("Permission denied (publickey).")
 }
 
-fn changed_host_key_guidance(code: Option<i32>, stderr: &str, address: &str) -> String {
-    if code == Some(255) && stderr.contains("REMOTE HOST IDENTIFICATION HAS CHANGED") {
+fn host_key_guidance(
+    code: Option<i32>,
+    stderr: &str,
+    user: &str,
+    address: &str,
+    known_hosts: Option<&Path>,
+) -> String {
+    if code != Some(255) {
+        return String::new();
+    }
+    if let Some(path) = known_hosts {
+        return if stderr.contains("Host key verification failed")
+            || stderr.contains("REMOTE HOST IDENTIFICATION HAS CHANGED")
+        {
+            format!(
+                "\nVerify the host key for {address} through its console or administrator, then add or replace its verified entry in {} before rerunning Fleetty.",
+                path.display()
+            )
+        } else {
+            String::new()
+        };
+    }
+    if stderr.contains("REMOTE HOST IDENTIFICATION HAS CHANGED") {
         format!(
-            "\nVerify the presented host-key fingerprint against a trusted source (such as the host console or administrator). Do not accept it if you cannot verify it. Only if the change is expected, run `ssh-keygen -R {}` for this IP, then reconnect and verify the replacement key before accepting it. Do not clear keys for the whole inventory.",
-            address
+            "\nVerify the replacement key for {address} through its console or administrator. \
+             For supported entries, approve the replacement when Fleetty asks or provide the verified public key in the inventory's .verified-host-keys file. \
+             For other entries, follow the OpenSSH diagnostic and verify the replacement with `ssh -l {user} {address}`."
+        )
+    } else if stderr.contains(auth::HOST_KEY_CONFIRMATION_REQUIRED) {
+        format!(
+            "\nVerify this host's fingerprint using its console or administrator. \
+             Approve the key when Fleetty asks, or add the verified public key to the inventory's known_hosts file. \
+             You can also verify and save the key with `ssh -l {user} {address}`."
         )
     } else {
         String::new()
@@ -366,6 +399,56 @@ fn connect_with(
     Err(last_error.expect("at least one address"))
 }
 
+fn probe_hostname(host: &Host, auth: &Auth, address: &str) -> io::Result<Output> {
+    // `hostname` is an optional package on some Arch installations.
+    let ssh_probe = |strict| {
+        ssh_with_policy(
+            host,
+            "cat /proc/sys/kernel/hostname",
+            false,
+            auth,
+            address,
+            strict,
+        )
+    };
+    let output = bounded_output(ssh_probe(false), None)?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if output.status.code() == Some(255)
+        && stderr.contains("REMOTE HOST IDENTIFICATION HAS CHANGED")
+    {
+        match known_hosts::repair(
+            address,
+            &stderr,
+            auth.known_hosts(),
+            auth.verified_host_keys(),
+        ) {
+            Ok(true) => return bounded_output(ssh_probe(true), None),
+            Ok(false) => {}
+            Err(err) => eprintln!("{address}: could not repair the saved SSH host key: {err}"),
+        }
+        return Ok(output);
+    }
+    if output.status.code() != Some(255)
+        || auth.known_hosts().is_some()
+        || !interactive()
+        || !stderr.contains(auth::HOST_KEY_CONFIRMATION_REQUIRED)
+    {
+        return Ok(output);
+    }
+    let Some(fingerprint) = auth::host_key_fingerprint(&stderr) else {
+        return Ok(output);
+    };
+    println!("{address}: OpenSSH presented {fingerprint}");
+    if !known_hosts::confirm_host_key("Trust this key and add it to known_hosts?")
+        .map_err(io::Error::other)?
+    {
+        return Ok(output);
+    }
+    let mut command = ssh_probe(false);
+    command.env(auth::VERIFIED_HOST_FINGERPRINT, fingerprint);
+    bounded_output(command, None)
+}
+
 fn connect_at(
     host: &Host,
     auth: &Auth,
@@ -373,11 +456,7 @@ fn connect_at(
     attempts: usize,
 ) -> Result<String, ConnectError> {
     for attempt in 1..=attempts {
-        // `hostname` is an optional package on some Arch installations.
-        let output = match bounded_output(
-            ssh_at(host, "cat /proc/sys/kernel/hostname", false, auth, address),
-            None,
-        ) {
+        let output = match probe_hostname(host, auth, address) {
             Ok(output) => output,
             Err(err) if err.kind() == io::ErrorKind::TimedOut && attempt < attempts => {
                 continue;
@@ -419,7 +498,13 @@ fn connect_at(
                     } else {
                         ""
                     },
-                    changed_host_key_guidance(output.status.code(), &stderr, address)
+                    host_key_guidance(
+                        output.status.code(),
+                        &stderr,
+                        &host.user,
+                        address,
+                        auth.known_hosts()
+                    )
                 ),
                 authentication_failed: authentication_failed(output.status.code(), &stderr),
             });
@@ -440,7 +525,7 @@ pub(crate) fn connect_account(
     host: &Host,
     credentials: &mut Credentials,
 ) -> Result<(String, Arc<Auth>), ConnectError> {
-    let host_keys = credentials.host_keys_path();
+    let shared = Arc::clone(&credentials.shared);
     connect_account_with(host, credentials, connect, |host| {
         let prompt = format!(
             "SSH authentication failed for {}. Try a different password for this account",
@@ -453,9 +538,7 @@ pub(crate) fn connect_account(
             "SSH and sudo password for {} (this run only): ",
             host.target()
         );
-        let mut auth = Auth::prompt_with(&label)?;
-        auth.use_temporary_host_keys(host_keys.clone());
-        Ok(Some(auth))
+        Ok(Some(shared.prompt_with(&label)?))
     })
 }
 
@@ -538,7 +621,6 @@ pub(crate) fn prepare_sudo(
     ssh_auth: &Arc<Auth>,
     credentials: &mut Credentials,
 ) -> Result<Arc<Auth>, String> {
-    let host_keys = credentials.host_keys_path();
     prepare_sudo_with(host, ssh_auth, credentials, check_sudo, |host| {
         let prompt = format!(
             "{} rejected the sudo password. Try a different sudo password for this account",
@@ -547,12 +629,10 @@ pub(crate) fn prepare_sudo(
         if !confirm(&prompt)? {
             return Ok(None);
         }
-        let mut auth = Auth::prompt_with(&format!(
+        Ok(Some(ssh_auth.prompt_with(&format!(
             "Sudo password for {} (this run only): ",
             host.target()
-        ))?;
-        auth.use_temporary_host_keys(host_keys.clone());
-        Ok(Some(auth))
+        ))?))
     })
 }
 
@@ -588,7 +668,7 @@ fn prepare_sudo_with(
 }
 
 pub(crate) fn boot_id(host: &Host, auth: &Auth) -> Result<String, String> {
-    boot_id_with(host, |address| {
+    boot_id_with(host, auth.known_hosts(), |address| {
         bounded_output(
             ssh_at(
                 host,
@@ -604,6 +684,7 @@ pub(crate) fn boot_id(host: &Host, auth: &Auth) -> Result<String, String> {
 
 fn boot_id_with(
     host: &Host,
+    known_hosts: Option<&Path>,
     mut read: impl FnMut(&str) -> io::Result<Output>,
 ) -> Result<String, String> {
     for address in host.connection_order() {
@@ -629,8 +710,15 @@ fn boot_id_with(
             ResultKind::Unreachable
         ) {
             return Err(format!(
-                "{address}: could not read boot ID: {}",
-                stderr.trim()
+                "{address}: could not read boot ID: {}{}",
+                stderr.trim(),
+                host_key_guidance(
+                    output.status.code(),
+                    &stderr,
+                    &host.user,
+                    address,
+                    known_hosts
+                )
             ));
         }
     }
@@ -711,7 +799,7 @@ mod tests {
     use crate::results::ResultKind;
     use std::os::fd::{FromRawFd, OwnedFd};
     use std::os::unix::process::ExitStatusExt;
-    use std::{collections::HashMap, process::Command};
+    use std::{collections::HashMap, fs, process::Command};
 
     fn multi_ip_host() -> Host {
         let inventory: Inventory = toml::from_str(
@@ -773,7 +861,7 @@ mod tests {
     fn boot_id_falls_back_after_a_nic_goes_down_but_not_on_key_failure() {
         let host = multi_ip_host();
         let mut tried = Vec::new();
-        let id = boot_id_with(&host, |ip| {
+        let id = boot_id_with(&host, None, |ip| {
             tried.push(ip.to_owned());
             Ok(if ip == "192.0.2.1" {
                 Output {
@@ -796,22 +884,22 @@ mod tests {
 
         host.set_dial_address("192.0.2.1");
         let mut tried = Vec::new();
-        assert!(
-            boot_id_with(&host, |ip| {
-                tried.push(ip.to_owned());
-                Ok(Output {
-                    status: ExitStatus::from_raw(255 << 8),
-                    stdout: vec![],
-                    stderr: b"Host key verification failed".to_vec(),
-                })
+        let error = boot_id_with(&host, None, |ip| {
+            tried.push(ip.to_owned());
+            Ok(Output {
+                status: ExitStatus::from_raw(255 << 8),
+                stdout: vec![],
+                stderr: b"REMOTE HOST IDENTIFICATION HAS CHANGED!\nHost key verification failed"
+                    .to_vec(),
             })
-            .is_err()
-        );
+        })
+        .unwrap_err();
+        assert!(error.contains("Verify the replacement key for 192.0.2.1"));
         assert_eq!(tried, ["192.0.2.1"]);
     }
 
     #[test]
-    fn temporary_host_key_trust_is_explicit_and_does_not_edit_user_known_hosts() {
+    fn ssh_uses_configured_host_key_policy() {
         let host = Host {
             address: "192.0.2.1".into(),
             fallback_ips: vec![],
@@ -820,8 +908,9 @@ mod tests {
             groups: vec![],
             priority: false,
             personal: false,
+            preselect: true,
         };
-        let mut auth = Auth::for_test(b"test-secret");
+        let auth = Auth::for_test(b"test-secret");
         let args: Vec<_> = ssh(&host, "true", false, &auth)
             .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
@@ -833,18 +922,39 @@ mod tests {
                 .any(|arg| arg.contains("StrictHostKeyChecking="))
         );
 
-        let private = tempfile::tempdir().unwrap();
-        let file = private.path().join("known_hosts");
-        auth.use_temporary_host_keys(Some(file.clone()));
-        let args: Vec<_> = ssh(&host, "true", false, &auth)
-            .get_args()
-            .map(|arg| arg.to_string_lossy().into_owned())
-            .collect();
-        assert!(args.contains(&format!("UserKnownHostsFile={}", file.display())));
-        assert!(args.contains(&"GlobalKnownHostsFile=/dev/null".to_string()));
-        assert!(args.contains(&"StrictHostKeyChecking=accept-new".to_string()));
-        assert!(args.contains(&"UpdateHostKeys=no".to_string()));
-        assert!(!file.exists()); // No keys are enrolled until an SSH connection is made.
+        assert!(!args.iter().any(|arg| arg.contains("UpdateHostKeys=")));
+    }
+
+    #[test]
+    fn inventory_known_hosts_is_optional_and_used_with_strict_checking() {
+        let dir = tempfile::tempdir().unwrap();
+        let inventory = dir.path().join("office ${literal} %h.toml");
+        let path = inventory.with_extension("known_hosts");
+        assert!(inventory_known_hosts(&inventory).unwrap().is_none());
+
+        fs::create_dir(&path).unwrap();
+        assert!(inventory_known_hosts(&inventory).is_err());
+        fs::remove_dir(&path).unwrap();
+        fs::write(&path, "# example").unwrap();
+        let known_hosts = path.canonicalize().unwrap();
+        assert_eq!(
+            inventory_known_hosts(&inventory).unwrap(),
+            Some(known_hosts.clone())
+        );
+
+        let auth =
+            Auth::for_test(b"test-secret").with_host_key_files(Some(known_hosts.clone()), None);
+        let command = ssh(&multi_ip_host(), "true", false, &auth);
+        let args: Vec<_> = command.get_args().collect();
+        assert!(args.contains(&std::ffi::OsStr::new(
+            "UserKnownHostsFile=${FLEETTY_KNOWN_HOSTS}"
+        )));
+        assert!(args.contains(&std::ffi::OsStr::new("StrictHostKeyChecking=yes")));
+        assert!(args.contains(&std::ffi::OsStr::new("UpdateHostKeys=no")));
+        assert!(args.contains(&std::ffi::OsStr::new("ControlPath=none")));
+        assert!(command.get_envs().any(|(name, value)| {
+            name == "FLEETTY_KNOWN_HOSTS" && value == Some(known_hosts.as_os_str())
+        }));
     }
 
     #[test]
@@ -918,13 +1028,14 @@ mod tests {
             groups: vec![],
             priority: false,
             personal: false,
+            preselect: true,
         };
         let warning = "WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!\nSHA256:example\nHost key verification failed.";
-        let guidance = changed_host_key_guidance(Some(255), warning, &host.address);
-        assert!(guidance.contains("Verify the presented host-key fingerprint"));
-        assert!(guidance.contains("Only if the change is expected"));
-        assert!(guidance.contains("ssh-keygen -R 192.0.2.1"));
-        assert!(!guidance.contains("admin@"));
+        let guidance = host_key_guidance(Some(255), warning, &host.user, &host.address, None);
+        assert!(guidance.contains("Verify the replacement key for 192.0.2.1"));
+        assert!(guidance.contains("approve the replacement when Fleetty asks"));
+        assert!(!guidance.contains("ssh-keygen"));
+        assert!(guidance.contains("ssh -l admin 192.0.2.1"));
         let (kind, retry) = classify_connection(Some(255), warning);
         assert!(matches!(kind, ResultKind::Failed));
         assert!(!retry);
@@ -933,8 +1044,25 @@ mod tests {
             (Some(255), "Connection refused"),
             (Some(1), warning),
         ] {
-            assert!(changed_host_key_guidance(code, message, &host.address).is_empty());
+            assert!(host_key_guidance(code, message, &host.user, &host.address, None).is_empty());
         }
+        let sidecar = Path::new("/fleet/office.known_hosts");
+        let guidance = host_key_guidance(Some(255), warning, "admin", "192.0.2.1", Some(sidecar));
+        assert!(guidance.contains("/fleet/office.known_hosts"));
+        assert!(guidance.contains("192.0.2.1"));
+        assert!(!guidance.contains("ssh-keygen"));
+    }
+
+    #[test]
+    fn first_use_host_key_guidance_uses_the_actual_address_and_does_not_remove_keys() {
+        let stderr = format!(
+            "{}\nHost key verification failed.",
+            auth::HOST_KEY_CONFIRMATION_REQUIRED
+        );
+        let guidance = host_key_guidance(Some(255), &stderr, "admin", "2001:db8::4", None);
+        assert!(guidance.contains("ssh -l admin 2001:db8::4"));
+        assert!(guidance.contains("Approve the key when Fleetty asks"));
+        assert!(!guidance.contains("ssh-keygen"));
     }
 
     #[test]
@@ -943,7 +1071,6 @@ mod tests {
             shared: Arc::new(Auth::for_test(b"shared")),
             alternate: HashMap::new(),
             sudo_alternate: HashMap::new(),
-            host_keys: None,
         };
         let admin = Host {
             address: "192.0.2.1".into(),
@@ -953,6 +1080,7 @@ mod tests {
             groups: vec!["servers".into()],
             priority: false,
             personal: false,
+            preselect: true,
         };
         let deploy = Host {
             user: "deploy".into(),
@@ -1004,7 +1132,6 @@ mod tests {
             shared: Arc::new(Auth::for_test(b"shared")),
             alternate: HashMap::new(),
             sudo_alternate: HashMap::new(),
-            host_keys: None,
         };
         let host = Host {
             address: "192.0.2.1".into(),
@@ -1014,6 +1141,7 @@ mod tests {
             groups: vec!["servers".into()],
             priority: false,
             personal: false,
+            preselect: true,
         };
         let other = Host {
             user: "admin".into(),
@@ -1070,12 +1198,12 @@ mod tests {
             groups: vec![],
             priority: false,
             personal: false,
+            preselect: true,
         };
         let mut credentials = Credentials {
             shared: Arc::new(Auth::for_test(b"shared")),
             alternate: HashMap::new(),
             sudo_alternate: HashMap::new(),
-            host_keys: None,
         };
         let ssh_auth = Arc::clone(&credentials.shared);
         let result = prepare_sudo_with(

@@ -3,7 +3,7 @@
 # Never store passwords here; Fleetty prompts for them during a run.
 [pcs]
 "192.0.2.10" = "kamilo"
-"192.0.2.11" = "kamilo"
+"192.0.2.11" = { users = "kamilo", preselect = false } # Starts unchecked; still selectable
 
 [servers]
 "203.0.113.10" = "admin"
@@ -22,7 +22,6 @@
 # "192.0.2.32" = { users = "user", disabled = true } # No fallback IPs needed.
 # disabled = true keeps the machine listed but excludes it from every run.
 
-# Exclude these machines from "all" by default; optional groups appear after
-# other groups but before "individual hosts" and can be selected explicitly.
+# Optional groups appear last; check them explicitly to include their machines.
 # [-optional]
 # "198.51.100.10" = "admin"

@@ -54,38 +54,79 @@ the only CLI argument. See [inventory.example.toml](../inventory.example.toml).
   be an array. `disabled = false` or omission means enabled. Use TOML booleans
   (`true`/`false`), not strings such as `"yes"`. Disabled entries are still
   parsed and validated, including their IPs and usernames.
-- Choose all, a group, or individual accounts. The same IP/username in several
-  groups is visited once. Before entering the shared password, choose one or
+- Check groups, then review the machines in those groups. Each primary IP appears
+  once, with only accounts from checked groups. Unchecking an IP skips all its
+  accounts for this run. Before entering the shared password, choose one or
   all accounts for each IP with multiple usernames when checking or running
   commands. Updates, reboots, and shutdowns require exactly one account per IP. A check
   of both accounts may ask again which passing account to use for an update.
+- Set `{ users = "admin", preselect = false }` to leave a machine unchecked
+  when its group is chosen. `preselect = true` or omitting the field uses the
+  normal default. An unchecked machine is still visible and can be checked
+  with **Space**. This setting applies to the whole IP: `false` in any group
+  wins. It only affects the interactive machine checklist. It does not
+  override `disabled = true`, optional-group rules, or preset exclusions.
 - A group beginning with `_` is **priority**: its machines run first, in numeric
   IP order. Other machines follow in numeric order. Priority applies to the
   entire IP, even when an account also belongs to a normal group. `[mgt]` alone
   is not special; use `[_mgt]` if you want priority behavior.
 - A group ending with `_`, such as `[laptops_]`, marks **personal**
-  machines. Before updating selected personal IPs, choose whether none, all,
-  or individually selected machines may reboot if packages change. Press Enter
-  to choose none. The marker applies to the entire IP, including accounts in
+  machines. Personal machines default to staying on after updates. The marker
+  applies to the entire IP, including accounts in
   other groups. An IP cannot be both personal (trailing `_`) and priority
   (leading `_`); Fleetty rejects that inventory. Personal and optional (`-`)
   may be combined across groups (or as `[-laptops_]`); excluded machines are
   not offered a reboot choice unless included in the run.
   Checks and custom commands do not automatically reboot machines.
-- A group beginning with `-`, such as `[-optional]`, is omitted when you choose
-  **all** unless you answer **Yes** to `Include excluded groups in all [y/N]`.
-  The default **No** excludes the entire IP, even when another account on it
-  belongs to a normal group. Selecting a group or an individual host explicitly
-  still includes it. These groups appear after regular groups, before
-  **individual hosts** (always last); **all** is always first. Use `-` rather
+- A group beginning with `-`, such as `[-optional]`, appears after regular groups.
+  If a machine also belongs to an optional group, it starts unchecked unless you
+  select one of its optional groups. You can still check it individually. Use `-` rather
   than `~` because TOML accepts
   `[-optional]` without quotes; `~` would require `["~optional"]`.
 - Do not put passwords, private keys, or key paths in the inventory.
 
+Type to filter, **↑/↓** to move, **Space** to toggle, **Enter** to accept or
+**Esc** to cancel. Numeric searches match consecutive digits. **←** clears all
+checks; **→** replaces the selection with all matching rows, including optional
+groups if visible. Filtering alone keeps hidden rows checked. Review the final
+targets before confirming. `NO_COLOR=1` disables colors.
+
+With redirected input or output, or `TERM=dumb`, Fleetty keeps the numbered
+menus (all, one group, or individual accounts). **All** excludes optional IPs
+unless you opt in. The numbered update flow asks about personal machines only.
+
+## Selection presets
+
+To start with saved selections, create `inventory.presets.toml` next to
+`inventory.toml` (for `work.toml`, use `work.presets.toml`). Example for the
+inventory above:
+
+```toml
+[office]
+groups = ["pcs", "servers"]
+exclude = ["192.0.2.10"]
+reboot = ["203.0.113.10"]
+
+[desktops]
+groups = ["pcs"]
+reboot = []
+```
+
+Pick a preset or **No preset** at startup. Without a presets file, Fleetty goes
+straight to group selection. Presets apply only to interactive checklists.
+`groups` uses exact inventory names including markers. `exclude` leaves those
+primary IPs unchecked. Use enabled primary IPs in both address lists; Fleetty
+rejects stale addresses and fallback IPs. `reboot` prechecks only the listed non-priority IPs for
+update reboots, including any listed personal machines. `[]` leaves all such
+boxes empty. Omit `reboot` to precheck regular machines and leave personal
+machines unchecked. Priority machines always reboot if packages change.
+These defaults are editable for each run. They never add machines outside the
+selected groups or affect the separate **Reboot** routine.
+
 ## SSH and passwords
 
 Fleetty calls `ssh -l <username> <ip>`. OpenSSH applies configuration for the
-**IP**, not a host alias. Connect manually first to check the host key. For a
+**IP**, not a host alias. For a
 host-specific identity, put the key path in `~/.ssh/config`:
 
 ```sshconfig
@@ -101,15 +142,28 @@ agent is available, first run `eval "$(ssh-agent -s)"`. Fleetty cannot answer
 **key-passphrase** prompts; an account password cannot replace a key on a
 public-key-only server.
 
-Before requesting a password, Fleetty asks whether to trust the first SSH host
-key seen for the selected IPs **this run**. The default **No** keeps your usual
-SSH host-key checks and stops on a changed key. **Yes** uses a private, temporary
-known-hosts file for Fleetty's SSH connections, accepts the first key seen for
-each IP without checking it against your saved keys, and removes the temporary
-file afterward. It does not erase or update `~/.ssh/known_hosts`. Choose Yes
-only if you accept that a different or impersonating machine at an IP could
-receive your SSH password and commands. The choice applies to checks, updates,
-reboots, shutdowns, and custom commands; it is not saved for future runs.
+Without a dedicated known-hosts file, Fleetty uses your normal OpenSSH host-key
+settings. When OpenSSH asks to verify a new machine, Fleetty shows the fingerprint.
+Press Enter or type `y` or `yes` (any case) to let OpenSSH save that key
+and continue. Approval applies only to the displayed fingerprint. Type `n`
+or `no` to skip the host. No fingerprint entry or export is required.
+
+If OpenSSH reports a changed key during the initial connection, Fleetty can
+repair a supported entry in the inventory or default personal `known_hosts`
+file. Fleetty warns you and shows the new fingerprint. If the change is
+unexpected, check the host console before approving it. Press Enter to replace
+only the stale entry and retry with strict checking. Fleetty saves the
+replacement only if it matches the displayed fingerprint. Type `n` to skip the
+host. Timeouts and password failures never trigger key replacement.
+
+For unattended repair, provisioning can put trusted OpenSSH public-key
+records in `inventory.verified-host-keys` beside `inventory.toml`
+(`work.verified-host-keys` for `work.toml`). Fleetty only uses a record that
+matches both the reported address and fingerprint. Automatic repair supports
+literal inventory IPs, including non-default ports and hashed entries. For a
+connection that uses a jump host, supply the verified public key in the export
+if the address cannot be reached directly. Fleetty leaves system-wide trust
+files, certificate authorities, and revoked keys alone.
 
 Fleetty always asks for a shared SSH/sudo password at the start of a run, even
 when SSH uses keys. You enter it twice; if the entries differ, Fleetty asks
@@ -128,6 +182,45 @@ as your local user, or a compromised remote machine receiving a password, can
 still access it. A shared password increases the impact if one host is
 compromised.
 
+### Bulk enrollment
+
+For new machines, export the verified **public** host keys from provisioning
+in OpenSSH `known_hosts` format: `IP key-type public-key`. Use `[IP]:port` for
+non-default ports. Then run:
+
+```sh
+fleetty --import-host-keys /path/to/verified-known-hosts inventory.toml
+```
+
+Replace `/path/to/verified-known-hosts` with the path to your actual export.
+Omit the inventory argument to use the default inventory. The command
+validates keys locally, imports only enabled inventory IPs and their fallback
+addresses, and makes no SSH connections. It adds entries to the inventory's
+`.known_hosts` file if present, or to `~/.ssh/known_hosts` otherwise. Existing
+literal entries are skipped; no keys are removed. If your SSH configuration
+uses a different personal `UserKnownHostsFile`, put your verified export in the
+inventory's `.known_hosts` file instead.
+
+For planned rotation with your normal OpenSSH settings, keep the old key
+available while the server introduces the new one. OpenSSH's `UpdateHostKeys`
+can learn the new key over an already-authenticated connection. Fleetty honors
+your OpenSSH setting for normal connections; a dedicated inventory file is
+updated explicitly through your trusted import or provisioning process.
+
+### Inventory known hosts
+
+To use a separate trust store, put `inventory.known_hosts` beside
+`inventory.toml` (for `work.toml`, use `work.known_hosts`). Seed it with
+OpenSSH-format entries for verified host keys or your SSH host CA. You can
+reuse entries you already verified in `~/.ssh/known_hosts`. For a larger fleet,
+put a trusted bulk export in this file.
+
+When the file exists, Fleetty uses it in place of your personal known-hosts
+files. System-wide OpenSSH trust settings still apply. Fleetty requires a
+trusted key and updates this file only through an import or a verified repair.
+If a key is missing, use a trusted export to add it. Without this file, Fleetty
+uses your usual OpenSSH settings.
+
 ## What each routine does
 
 Kartouche prints a banner and append-only host steps with a title and sequential
@@ -137,7 +230,9 @@ to interactive pacman/AUR prompts. Reboot and shutdown requests are still dispat
 together after preflight. Set `PAUSE_SECONDS` in `src/kartouche.rs` to change the
 pause (`0` disables it); redirected output never pauses.
 
-1. **Check, then optionally update** runs read-only SSH checks for each
+1. **Check, then optionally update** is the default routine. Press Enter at
+   **Start read-only checks [Y/n]** to accept or type `n` to stop. It runs
+   read-only SSH checks for each
    selected account: hostname, clock (within two minutes of this computer),
    pacman lock, boot ID, and AUR helper. Failed accounts are excluded. After
    showing results, Fleetty asks which account to use if a passing IP has
@@ -160,7 +255,7 @@ pause (`0` disables it); redirected output never pauses.
    reboot skips remaining updates. Normal machines proceed to the next update
    immediately, then their reboots are checked in parallel at the end. Even
    after five minutes, a machine reachable at final verification can still
-   be confirmed. For personal machines where reboot was not allowed, packages
+   be confirmed. For machines where reboot was not allowed, packages
    are updated but the machine stays on; results say **updated; reboot pending**
    and warn that a manual reboot is still needed. Reboot verification does not
    check services or applications.

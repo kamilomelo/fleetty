@@ -9,7 +9,7 @@ use std::{
             net::{UnixListener, UnixStream},
         },
     },
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Command,
     sync::{
         Arc,
@@ -21,6 +21,8 @@ use std::{
 
 struct Secret(Vec<u8>);
 const MAX_PASSWORD_BYTES: usize = 1024;
+pub(crate) const HOST_KEY_CONFIRMATION_REQUIRED: &str = "SSH host key needs first-use verification";
+pub(crate) const VERIFIED_HOST_FINGERPRINT: &str = "FLEETTY_VERIFIED_HOST_FINGERPRINT";
 
 impl Drop for Secret {
     fn drop(&mut self) {
@@ -98,7 +100,8 @@ pub struct Auth {
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
     executable: PathBuf,
-    host_keys: Option<PathBuf>,
+    known_hosts: Option<Arc<Path>>,
+    verified_host_keys: Option<Arc<Path>>,
 }
 
 impl Auth {
@@ -118,10 +121,13 @@ impl Auth {
         }
     }
 
-    pub fn prompt_with(label: &str) -> Result<Self, String> {
+    pub fn prompt_with(&self, label: &str) -> Result<Self, String> {
         let mut tty = open_tty()?;
         let mut secret = read_password(&mut tty, label)?;
-        Self::from_secret(std::mem::take(&mut secret.0))
+        let mut auth = Self::from_secret(std::mem::take(&mut secret.0))?;
+        auth.known_hosts = self.known_hosts.clone();
+        auth.verified_host_keys = self.verified_host_keys.clone();
+        Ok(auth)
     }
 
     fn from_secret(secret: Vec<u8>) -> Result<Self, String> {
@@ -161,7 +167,8 @@ impl Auth {
             stop,
             worker: Some(worker),
             executable,
-            host_keys: None,
+            known_hosts: None,
+            verified_host_keys: None,
         })
     }
 
@@ -170,15 +177,26 @@ impl Auth {
             .env("SSH_ASKPASS", &self.executable)
             .env("SSH_ASKPASS_REQUIRE", "force")
             .env("DISPLAY", "fleetty")
+            .env_remove(VERIFIED_HOST_FINGERPRINT)
             .env("FLEETTY_ASKPASS_SOCKET", &self.path);
     }
 
-    pub fn use_temporary_host_keys(&mut self, path: Option<PathBuf>) {
-        self.host_keys = path;
+    pub(crate) fn with_host_key_files(
+        mut self,
+        known_hosts: Option<PathBuf>,
+        verified_host_keys: Option<PathBuf>,
+    ) -> Self {
+        self.known_hosts = known_hosts.map(Arc::from);
+        self.verified_host_keys = verified_host_keys.map(Arc::from);
+        self
     }
 
-    pub fn temporary_host_keys(&self) -> Option<&std::path::Path> {
-        self.host_keys.as_deref()
+    pub(crate) fn known_hosts(&self) -> Option<&Path> {
+        self.known_hosts.as_deref()
+    }
+
+    pub(crate) fn verified_host_keys(&self) -> Option<&Path> {
+        self.verified_host_keys.as_deref()
     }
 
     pub fn password(&self) -> &[u8] {
@@ -243,8 +261,37 @@ impl Drop for Auth {
     }
 }
 
+pub(crate) fn host_key_fingerprint(text: &str) -> Option<&str> {
+    text.lines().find_map(|line| {
+        let (_, value) = line.split_once(" key fingerprint is: ")?;
+        sha256_fingerprint(value)
+    })
+}
+
+pub(crate) fn sha256_fingerprint(value: &str) -> Option<&str> {
+    let fingerprint = value.trim().trim_end_matches('.');
+    let hash = fingerprint.strip_prefix("SHA256:")?;
+    (hash.len() == 43
+        && hash
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/'))
+    .then_some(fingerprint)
+}
+
 pub fn askpass() -> Result<(), String> {
     let prompt = env::args().nth(1).unwrap_or_default();
+    if prompt.starts_with("The authenticity of host ")
+        && prompt.contains("Are you sure you want to continue connecting")
+    {
+        if let Some(fingerprint) = host_key_fingerprint(&prompt) {
+            if env::var(VERIFIED_HOST_FINGERPRINT).as_deref() == Ok(fingerprint) {
+                // Let OpenSSH match the verified fingerprint and save the key.
+                return writeln!(io::stdout(), "{fingerprint}").map_err(|err| err.to_string());
+            }
+            eprintln!("SSH key fingerprint is: {fingerprint}");
+        }
+        return Err(HOST_KEY_CONFIRMATION_REQUIRED.into());
+    }
     // Never treat a host-key or key-passphrase question as a password prompt.
     if !prompt.to_ascii_lowercase().contains("password") {
         return Err("unsupported SSH prompt; verify host keys and unlock SSH keys first".into());

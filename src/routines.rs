@@ -1,21 +1,22 @@
 use crate::{
     aur::Aur,
     auth::Auth,
-    inventory::{Host, Inventory, build_hosts},
+    inventory::{Host, load_hosts},
     kartouche::{Steps, Style},
+    picker::{self, Preset},
     results::{ResultKind, print_results, report_attention},
     ssh::{
         Credentials, boot_id, check_read_only, connect_account, prepare_sudo, reboot, shutdown, ssh,
     },
     ui::{
-        Color, ask, choose_action_accounts, choose_optional_accounts, confirm, pretty_menu,
-        select_hosts, stderr_color, stdout_color,
+        Color, ask, choose_action_accounts, choose_optional_accounts, confirm, confirm_default_yes,
+        interactive, pretty_menu, select_hosts, stderr_color, stdout_color,
     },
     update::{UpdateOutcome, update},
 };
 use std::{
     collections::HashSet,
-    fs, io,
+    io,
     io::Write,
     path::Path,
     sync::Arc,
@@ -99,15 +100,15 @@ fn personal_reboot_selection(
 }
 
 pub(crate) fn run_inventory(path: &Path) -> Result<(), String> {
-    let text = fs::read_to_string(path).map_err(|e| {
-        format!(
-            "{}: {e}. Choose Edit inventory from the menu to create it",
-            path.display()
-        )
-    })?;
-    let inventory: Inventory = toml::from_str(&text).map_err(|e| e.to_string())?;
-    let hosts = build_hosts(&inventory)?;
-    let selected = select_hosts(&hosts)?;
+    let hosts = load_hosts(path)?;
+    let (selected, preset) = if interactive() {
+        let Some(selection) = picker::select(path, &hosts)? else {
+            return Ok(());
+        };
+        selection
+    } else {
+        (select_hosts(&hosts)?, Preset::default())
+    };
     let routine = pretty_menu(
         "Routine",
         &[
@@ -117,6 +118,7 @@ pub(crate) fn run_inventory(path: &Path) -> Result<(), String> {
             "Shutdown (parallel)",
             "Run command (sequential)",
         ],
+        Some(1),
     )?;
     let selected = match routine {
         2..=4 => choose_action_accounts(
@@ -138,7 +140,23 @@ pub(crate) fn run_inventory(path: &Path) -> Result<(), String> {
             .collect::<Vec<_>>()
             .join(", ")
     );
-    if !confirm("Proceed")? {
+    let update_reboots = if routine == 2 && interactive() {
+        let Some(allowed) = picker::reboots(&selected, &preset)? else {
+            return Ok(());
+        };
+        Some(allowed)
+    } else {
+        None
+    };
+    let confirmed = match routine {
+        1 => confirm_default_yes("Start read-only checks"),
+        2 => confirm("Update the selected hosts"),
+        3 => confirm("Continue to reboot confirmation"),
+        4 => confirm("Continue to shutdown confirmation"),
+        5 => confirm("Continue to command entry"),
+        _ => unreachable!(),
+    }?;
+    if !confirmed {
         return Ok(());
     }
     let command = if routine == 5 {
@@ -160,15 +178,12 @@ pub(crate) fn run_inventory(path: &Path) -> Result<(), String> {
     if routine == 4 && !confirm("Send shutdown to ALL selected hosts? This is irreversible")? {
         return Ok(());
     }
-    let trust_current_keys = confirm(
-        "Trust the first SSH host key seen for selected IPs this run (ignores saved keys; weaker identity protection)",
-    )?;
-    let mut credentials = Credentials::prompt(trust_current_keys)?;
+    let mut credentials = Credentials::prompt(path)?;
     if routine == 1 {
-        return check_then_optionally_update(&selected, &mut credentials);
+        return check_then_optionally_update(&selected, &mut credentials, &preset);
     }
     let results = match routine {
-        2 => run_updates(&selected, &mut credentials)?,
+        2 => run_updates(&selected, &mut credentials, update_reboots)?,
         3 => run_reboot(&selected, &mut credentials)?,
         4 => run_shutdown(&selected, &mut credentials)?,
         5 => run_commands(&selected, command.as_deref().unwrap(), &mut credentials),
@@ -381,6 +396,7 @@ fn run_commands(
 fn check_then_optionally_update(
     selected: &[&Host],
     credentials: &mut Credentials,
+    preset: &Preset,
 ) -> Result<(), String> {
     let mut checked = Vec::new();
     let mut ready = Vec::new();
@@ -452,11 +468,19 @@ fn check_then_optionally_update(
     ))? {
         return report_attention(&checked);
     }
+    let reboots = if interactive() {
+        let Some(allowed) = picker::reboots(&ready, preset)? else {
+            return report_attention(&checked);
+        };
+        Some(allowed)
+    } else {
+        None
+    };
     let mut results: Vec<_> = checked
         .into_iter()
         .filter(|(_, result)| !matches!(result, ResultKind::Done))
         .collect();
-    results.extend(run_updates(&ready, credentials)?);
+    results.extend(run_updates(&ready, credentials, reboots)?);
     print_results(&results);
     report_attention(&results)
 }
@@ -472,8 +496,21 @@ struct PendingReboot {
 fn run_updates(
     hosts: &[&Host],
     credentials: &mut Credentials,
+    update_reboots: Option<HashSet<String>>,
 ) -> Result<Vec<(String, ResultKind)>, String> {
-    let personal_reboots = choose_personal_reboots(hosts)?;
+    let reboots = match update_reboots {
+        Some(allowed) => allowed,
+        None => {
+            let mut allowed = choose_personal_reboots(hosts)?;
+            allowed.extend(
+                hosts
+                    .iter()
+                    .filter(|h| !h.personal)
+                    .map(|h| h.address.clone()),
+            );
+            allowed
+        }
+    };
     let mut results = Vec::new();
     let mut pending = Vec::new();
     let mut steps = start_host_steps("update", hosts);
@@ -486,12 +523,9 @@ fn run_updates(
             Ok((name, auth)) => {
                 println!("Found {name} ({})", host.target());
                 let outcome = match prepare_sudo(host, &auth, credentials) {
-                    Ok(sudo_auth) => update(
-                        host,
-                        &auth,
-                        &sudo_auth,
-                        !host.personal || personal_reboots.contains(&host.address),
-                    )?,
+                    Ok(sudo_auth) => {
+                        update(host, &auth, &sudo_auth, reboots.contains(&host.address))?
+                    }
                     Err(err) => {
                         eprintln!(
                             "{}",
@@ -662,6 +696,7 @@ mod tests {
             groups: vec!["laptops_".into()],
             priority: false,
             personal: true,
+            preselect: true,
         };
         let second = Host {
             address: "192.0.2.2".into(),
@@ -714,6 +749,7 @@ mod tests {
             groups: vec!["servers".into()],
             priority: false,
             personal: false,
+            preselect: true,
         };
         let requested = Instant::now() - REBOOT_TIMEOUT - Duration::from_secs(1);
         assert!(matches!(
