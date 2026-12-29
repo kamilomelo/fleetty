@@ -6,23 +6,46 @@ It uses your local OpenSSH configuration and installs nothing on remote hosts.
 
 ## Get started
 
-On Arch Linux, install the build tools and OpenSSH:
+### Install or update
+
+On Arch Linux, install the prerequisites once:
 
 ```sh
-sudo pacman -S --needed git rust gcc openssh
-git clone https://github.com/kamilomelo/fleetty.git
-cd fleetty
+sudo pacman -S --needed curl git rust gcc openssh
 ```
 
-From the checkout:
+Run this as your normal user to install Fleetty. Run the same command again
+to update:
 
 ```sh
+curl -fsSL https://raw.githubusercontent.com/kamilomelo/fleetty/main/install.sh | sh
+```
+
+The [installer](install.sh) builds the latest stable `vX.Y.Z` tag with Cargo
+and its locked dependencies. It installs `~/.local/bin/fleetty` and leaves your
+inventory and SSH configuration untouched. To review the script first, download
+it with `curl -fsSLO https://raw.githubusercontent.com/kamilomelo/fleetty/main/install.sh`,
+inspect `install.sh`, then run `sh install.sh`.
+
+Launch with `~/.local/bin/fleetty`, or add `~/.local/bin` to your `PATH`
+and run `fleetty`.
+
+### Build from a checkout
+
+With the same build tools and OpenSSH installed:
+
+```sh
+git clone https://github.com/kamilomelo/fleetty.git
+cd fleetty
 cargo install --path . --root "$HOME/.local" --locked
 "$HOME/.local/bin/fleetty"
 ```
 
-Add `~/.local/bin` to your `PATH` to run `fleetty` from anywhere. Add `--offline`
-if dependencies are cached; use `--force` when reinstalling after a code change.
+Add `--offline` if dependencies are cached; use `--force` when reinstalling
+after a code change.
+
+### First run
+
 The menu can create and edit
 `~/.config/fleetty/inventory.toml` (or `$XDG_CONFIG_HOME/fleetty/inventory.toml`).
 You can also run `fleetty /path/to/inventory.toml` to skip the home menu.
