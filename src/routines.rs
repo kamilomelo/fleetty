@@ -5,9 +5,7 @@ use crate::{
     kartouche::{Steps, Style},
     picker::{self, Preset},
     results::{ResultKind, print_results, report_attention},
-    ssh::{
-        Credentials, boot_id, check_read_only, connect_account, prepare_sudo, reboot, shutdown, ssh,
-    },
+    ssh::{Credentials, boot_id, check_host, connect_account, prepare_sudo, reboot, shutdown, ssh},
     ui::{
         Color, ask, choose_action_accounts, choose_optional_accounts, confirm, confirm_default_yes,
         interactive, pretty_menu, select_hosts, stderr_color, stdout_color,
@@ -409,7 +407,7 @@ fn check_then_optionally_update(
         match connect_account(host, credentials) {
             Ok((name, auth)) => {
                 let label = format!("{name} ({})", host.target());
-                match check_read_only(host, &auth) {
+                match check_host(host, &auth, credentials) {
                     Ok(aur) => {
                         println!(
                             "{label}: {} SSH, clock, pacman lock, boot ID; AUR: {}",

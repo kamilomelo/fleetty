@@ -22,6 +22,8 @@ const CONNECTION_ATTEMPTS: usize = 3;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 const PROBE_OUTPUT_LIMIT: usize = 16 * 1024;
 const MAX_CLOCK_SKEW: u64 = 120;
+const CLOCK_SYNC_TIMEOUT: Duration = Duration::from_secs(60);
+const CLOCK_SYNC_INTERVAL: Duration = Duration::from_secs(5);
 pub(crate) struct ConnectError {
     pub(crate) kind: ResultKind,
     pub(crate) message: String,
@@ -739,7 +741,43 @@ pub(crate) fn detect_aur(host: &Host, auth: &Auth) -> Result<Aur, String> {
     }
 }
 
-pub(crate) fn preflight(host: &Host, auth: &Auth) -> Result<(), String> {
+pub(crate) enum PreflightError {
+    Check(String),
+    Clock(String),
+}
+
+impl std::fmt::Display for PreflightError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Check(message) | Self::Clock(message) => f.write_str(message),
+        }
+    }
+}
+
+pub(crate) fn preflight(
+    host: &Host,
+    auth: &Auth,
+    enable_ntp: impl FnOnce() -> Result<(), String>,
+) -> Result<(), PreflightError> {
+    check_pacman_lock(host, auth).map_err(PreflightError::Check)?;
+    let Some(skew) = clock_skew(host, auth, PROBE_TIMEOUT).map_err(PreflightError::Check)? else {
+        return Ok(());
+    };
+    let message = format!(
+        "clock differs from this computer by at least {skew}s (maximum allowed {MAX_CLOCK_SKEW}s)"
+    );
+    if !interactive() {
+        return Err(PreflightError::Clock(format!(
+            "{message}; check time synchronization"
+        )));
+    }
+    println!("{}: {message}", host.target());
+    repair_clock(host, auth, enable_ntp)
+        .map_err(|err| PreflightError::Clock(format!("{message}; {err}")))?;
+    check_pacman_lock(host, auth).map_err(PreflightError::Check)
+}
+
+fn check_pacman_lock(host: &Host, auth: &Auth) -> Result<(), String> {
     let lock = bounded_output(
         ssh(host, "test ! -e /var/lib/pacman/db.lck", false, auth),
         None,
@@ -748,12 +786,21 @@ pub(crate) fn preflight(host: &Host, auth: &Auth) -> Result<(), String> {
     if !lock.status.success() {
         return Err("pacman database is locked or the lock check failed".into());
     }
+    Ok(())
+}
+
+fn clock_skew(host: &Host, auth: &Auth, timeout: Duration) -> Result<Option<u64>, String> {
     // `timedatectl` can report "no" for hosts using a different time service.
     // Compare the actual remote clock against this computer instead, accounting
     // for the time spent establishing the SSH connection.
     let before = unix_time()?;
-    let clock = bounded_output(ssh(host, "date +%s", false, auth), None)
-        .map_err(|e| format!("remote clock check: {e}"))?;
+    let clock = bounded_output_with(
+        &mut ssh(host, "date +%s", false, auth),
+        None,
+        timeout,
+        PROBE_OUTPUT_LIMIT,
+    )
+    .map_err(|e| format!("remote clock check: {e}"))?;
     let after = unix_time()?;
     if !clock.status.success() {
         return Err(format!(
@@ -765,10 +812,117 @@ pub(crate) fn preflight(host: &Host, auth: &Auth) -> Result<(), String> {
         .trim()
         .parse::<u64>()
         .map_err(|_| "remote clock returned an invalid Unix timestamp".to_string())?;
-    let skew = before.abs_diff(remote).min(after.abs_diff(remote));
-    if !clock_within_range(before, after, remote) {
+    Ok((!clock_within_range(before, after, remote))
+        .then(|| before.abs_diff(remote).min(after.abs_diff(remote))))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum TimeSync {
+    Running,
+    Disabled,
+    Unavailable,
+}
+
+fn time_sync_status(output: &str) -> Result<TimeSync, String> {
+    let property = |name| {
+        output
+            .lines()
+            .filter_map(|line| line.split_once('='))
+            .find(|(key, _)| *key == name)
+            .map(|(_, value)| value)
+    };
+    if property("ExistingTimeService") == Some("yes") {
+        return Ok(TimeSync::Running);
+    }
+    match (property("NTP"), property("CanNTP")) {
+        (Some("yes"), _) => Ok(TimeSync::Running),
+        (Some("no"), Some("yes")) => Ok(TimeSync::Disabled),
+        (Some("no"), Some("no")) => Ok(TimeSync::Unavailable),
+        _ => Err("could not determine remote NTP status".into()),
+    }
+}
+
+fn remote_time_sync(host: &Host, auth: &Auth) -> Result<TimeSync, String> {
+    // An active service may not be registered with systemd-timedated.
+    let command = "systemctl is-active --quiet systemd-timesyncd.service chronyd.service \
+                   chrony.service ntpd.service ntpsec.service openntpd.service; \
+                   case $? in \
+                     0) printf 'ExistingTimeService=yes\\n';; \
+                     3|4) timedatectl show -p NTP -p CanNTP;; \
+                     *) exit 1;; \
+                   esac";
+    let output = bounded_output(ssh(host, command, false, auth), None)
+        .map_err(|err| format!("could not check remote time service: {err}"))?;
+    if !output.status.success() {
         return Err(format!(
-            "clock differs from this computer by at least {skew}s (maximum allowed {MAX_CLOCK_SKEW}s); check time synchronization"
+            "could not check remote time service ({})",
+            output.status
+        ));
+    }
+    time_sync_status(&String::from_utf8_lossy(&output.stdout))
+}
+
+fn repair_clock(
+    host: &Host,
+    auth: &Auth,
+    enable_ntp: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    match remote_time_sync(host, auth)? {
+        TimeSync::Unavailable => return Err("no supported time service is available".into()),
+        TimeSync::Running => println!("{}: time sync already enabled; rechecking", host.target()),
+        TimeSync::Disabled => {
+            let mut local = Command::new("timedatectl");
+            local
+                .args(["show", "-p", "NTPSynchronized", "--value"])
+                .stdin(Stdio::null());
+            if !bounded_output(local, None)
+                .is_ok_and(|output| output.status.success() && output.stdout.trim_ascii() == b"yes")
+            {
+                return Err("could not verify that the local clock is synchronized".into());
+            }
+            println!(
+                "{}: local clock synchronized; remote NTP disabled",
+                host.target()
+            );
+            if !confirm("Enable remote time synchronization and recheck?")? {
+                return Err("time synchronization repair declined".into());
+            }
+            enable_ntp()?;
+        }
+    }
+    println!("{}: waiting up to 60s for clocks to agree", host.target());
+    let deadline = Instant::now() + CLOCK_SYNC_TIMEOUT;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(format!(
+                "clock still outside the {MAX_CLOCK_SKEW}s tolerance after 60s"
+            ));
+        }
+        if clock_skew(host, auth, remaining.min(PROBE_TIMEOUT))?.is_none() {
+            println!("{}: clock check passed", host.target());
+            return Ok(());
+        }
+        thread::sleep(CLOCK_SYNC_INTERVAL.min(deadline.saturating_duration_since(Instant::now())));
+    }
+}
+
+pub(crate) fn enable_time_sync(host: &Host, auth: &Auth, sudo_auth: &Auth) -> Result<(), String> {
+    let output = bounded_output(
+        ssh(
+            host,
+            "sudo -S -p '' -- timedatectl set-ntp true",
+            false,
+            auth,
+        ),
+        Some(sudo_auth.password()),
+    )
+    .map_err(|err| format!("could not enable remote time synchronization: {err}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "could not enable remote time synchronization ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
     Ok(())
@@ -786,8 +940,16 @@ fn unix_time() -> Result<u64, String> {
         .as_secs())
 }
 
-pub(crate) fn check_read_only(host: &Host, auth: &Auth) -> Result<Aur, String> {
-    preflight(host, auth)?;
+pub(crate) fn check_host(
+    host: &Host,
+    auth: &Arc<Auth>,
+    credentials: &mut Credentials,
+) -> Result<Aur, String> {
+    preflight(host, auth, || {
+        let sudo_auth = prepare_sudo(host, auth, credentials)?;
+        enable_time_sync(host, auth, &sudo_auth)
+    })
+    .map_err(|err| err.to_string())?;
     boot_id(host, auth)?;
     detect_aur(host, auth)
 }
@@ -1303,5 +1465,22 @@ mod tests {
         assert!(clock_within_range(1_000, 1_002, 880));
         assert!(!clock_within_range(1_000, 1_002, 879));
         assert!(!clock_within_range(1_000, 1_002, 1_123));
+    }
+
+    #[test]
+    fn time_sync_status_preserves_running_services_and_requires_explicit_support() {
+        for (output, status) in [
+            ("CanNTP=yes\nNTP=yes\n", TimeSync::Running),
+            ("NTP=no\nCanNTP=yes\n", TimeSync::Disabled),
+            ("CanNTP=no\nNTP=no\n", TimeSync::Unavailable),
+            (
+                "CanNTP=no\nNTP=no\nExistingTimeService=yes\n",
+                TimeSync::Running,
+            ),
+        ] {
+            assert_eq!(time_sync_status(output).unwrap(), status);
+        }
+        assert!(time_sync_status("NTP=no\n").is_err());
+        assert!(time_sync_status("").is_err());
     }
 }

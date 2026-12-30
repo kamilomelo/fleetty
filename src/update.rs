@@ -3,7 +3,10 @@ use crate::{
     auth::{self, Auth},
     inventory::Host,
     results::ResultKind,
-    ssh::{boot_id, detect_aur, preflight, shutdown, sized_interactive_command, ssh},
+    ssh::{
+        PreflightError, boot_id, detect_aur, enable_time_sync, preflight, shutdown,
+        sized_interactive_command, ssh,
+    },
     ui::{Color, confirm, menu, pretty_menu, stderr_color, stdout_color},
 };
 use std::{
@@ -263,16 +266,16 @@ pub(crate) fn update(
     sudo_auth: &Auth,
     reboot: bool,
 ) -> Result<UpdateOutcome, String> {
-    loop {
-        match preflight(host, auth) {
-            Ok(()) => break,
-            Err(err) => eprintln!(
-                "{}",
-                stderr_color(
-                    &format!("{}: preflight needs attention: {err}", host.target()),
-                    Color::Yellow
-                )
-            ),
+    while let Err(err) = preflight(host, auth, || enable_time_sync(host, auth, sudo_auth)) {
+        eprintln!(
+            "{}",
+            stderr_color(
+                &format!("{}: preflight needs attention: {err}", host.target()),
+                Color::Yellow
+            )
+        );
+        if matches!(err, PreflightError::Clock(_)) {
+            return Ok(UpdateOutcome::Complete(ResultKind::Failed));
         }
         match menu(
             "Next step",

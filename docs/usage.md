@@ -274,6 +274,22 @@ pause (`0` disables it); redirected output never pauses.
    selected account, as its SSH user. It does not elevate with sudo for you;
    use only commands you trust.
 
+### Clock recovery
+
+During interactive checks and update preflight, a clock difference over two
+minutes triggers time-sync recovery. If a remote time service is already enabled
+or running, Fleetty rechecks without restarting it. If time sync is disabled,
+Fleetty offers to enable it only when a supported remote service is available
+and `timedatectl` confirms that the local clock is synchronized. The recovery
+prompt defaults to **No**. Approving it uses the usual sudo credentials to run
+`timedatectl set-ntp true` on that host.
+
+Fleetty rechecks the actual clock every five seconds for up to one minute. If
+skew stays above two minutes, or recovery is declined or unavailable, the host is
+flagged and skipped. A passing recheck restores eligibility; it doesn't bypass
+update confirmation. Noninteractive runs report clock skew without attempting
+recovery.
+
 ## Results and safety
 
 - Final results use kartouche's summary rail: `✓` means done (including no
