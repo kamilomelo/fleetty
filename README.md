@@ -8,14 +8,21 @@ It uses your local OpenSSH configuration and installs nothing on remote hosts.
 
 ### Install or update
 
-On Arch Linux, install the prerequisites once:
+On Arch Linux, paste this into Bash or Zsh as your normal user to install or
+update Fleetty:
 
 ```sh
-sudo pacman -S --needed curl git rust gcc openssh
+(command -v curl >/dev/null || sudo pacman -S --needed curl) &&
+  curl -fsSL https://raw.githubusercontent.com/kamilomelo/fleetty/main/install.sh | sh &&
+  { command -v fleetty >/dev/null || export PATH="$PATH:$HOME/.local/bin"; }
 ```
 
-Run this as your normal user to install Fleetty. Run the same command again
-to update:
+Run `fleetty` in the same terminal. The command installs `curl` if needed,
+then the installer uses `sudo pacman -S --needed` for missing prerequisites
+(`git`, `rust`, `gcc`, `openssh`). Confirm the package transaction if prompted.
+Fleetty itself is installed as your user.
+
+If you already have `curl`, the shorter form works in a new terminal:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/kamilomelo/fleetty/main/install.sh | sh
@@ -27,14 +34,17 @@ inventory and SSH configuration untouched. To review the script first, download
 it with `curl -fsSLO https://raw.githubusercontent.com/kamilomelo/fleetty/main/install.sh`,
 inspect `install.sh`, then run `sh install.sh`.
 
-Launch with `~/.local/bin/fleetty`, or add `~/.local/bin` to your `PATH`
-and run `fleetty`.
+If `~/.local/bin` is missing from `PATH`, the installer adds it for future
+shells (`~/.bashrc`, Zsh's `.zshrc`, `fish_add_path`, or `~/.profile` for
+other shells). Run `fleetty` in a new terminal, or `~/.local/bin/fleetty`
+immediately in this one.
 
 ### Build from a checkout
 
-With the same build tools and OpenSSH installed:
+To build directly from the repository on Arch:
 
 ```sh
+sudo pacman -S --needed git rust gcc openssh
 git clone https://github.com/kamilomelo/fleetty.git
 cd fleetty
 cargo install --path . --root "$HOME/.local" --locked
