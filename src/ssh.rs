@@ -24,6 +24,8 @@ const PROBE_OUTPUT_LIMIT: usize = 16 * 1024;
 const MAX_CLOCK_SKEW: u64 = 120;
 const CLOCK_SYNC_TIMEOUT: Duration = Duration::from_secs(60);
 const CLOCK_SYNC_INTERVAL: Duration = Duration::from_secs(5);
+const TIME_SERVICE_UNITS: &str = "systemd-timesyncd.service chronyd.service chrony.service \
+                                 ntpd.service ntpsec.service openntpd.service";
 pub(crate) struct ConnectError {
     pub(crate) kind: ResultKind,
     pub(crate) message: String,
@@ -768,7 +770,7 @@ pub(crate) fn preflight(
     );
     if !interactive() {
         return Err(PreflightError::Clock(format!(
-            "{message}; check time synchronization"
+            "{message}; time recovery requires an interactive terminal"
         )));
     }
     println!("{}: {message}", host.target());
@@ -823,35 +825,40 @@ enum TimeSync {
     Unavailable,
 }
 
+fn time_property<'a>(output: &'a str, name: &str) -> Option<&'a str> {
+    output
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .find(|(key, _)| *key == name)
+        .map(|(_, value)| value)
+}
+
 fn time_sync_status(output: &str) -> Result<TimeSync, String> {
-    let property = |name| {
-        output
-            .lines()
-            .filter_map(|line| line.split_once('='))
-            .find(|(key, _)| *key == name)
-            .map(|(_, value)| value)
-    };
-    if property("ExistingTimeService") == Some("yes") {
+    if time_property(output, "ExistingTimeService") == Some("yes") {
         return Ok(TimeSync::Running);
     }
-    match (property("NTP"), property("CanNTP")) {
+    match (
+        time_property(output, "NTP"),
+        time_property(output, "CanNTP"),
+    ) {
         (Some("yes"), _) => Ok(TimeSync::Running),
         (Some("no"), Some("yes")) => Ok(TimeSync::Disabled),
         (Some("no"), Some("no")) => Ok(TimeSync::Unavailable),
-        _ => Err("could not determine remote NTP status".into()),
+        _ => Err("could not determine NTP status".into()),
     }
 }
 
 fn remote_time_sync(host: &Host, auth: &Auth) -> Result<TimeSync, String> {
     // An active service may not be registered with systemd-timedated.
-    let command = "systemctl is-active --quiet systemd-timesyncd.service chronyd.service \
-                   chrony.service ntpd.service ntpsec.service openntpd.service; \
-                   case $? in \
+    let command = format!(
+        "systemctl is-active --quiet {TIME_SERVICE_UNITS}; \
+         case $? in \
                      0) printf 'ExistingTimeService=yes\\n';; \
                      3|4) timedatectl show -p NTP -p CanNTP;; \
                      *) exit 1;; \
-                   esac";
-    let output = bounded_output(ssh(host, command, false, auth), None)
+         esac"
+    );
+    let output = bounded_output(ssh(host, &command, false, auth), None)
         .map_err(|err| format!("could not check remote time service: {err}"))?;
     if !output.status.success() {
         return Err(format!(
@@ -860,6 +867,72 @@ fn remote_time_sync(host: &Host, auth: &Auth) -> Result<TimeSync, String> {
         ));
     }
     time_sync_status(&String::from_utf8_lossy(&output.stdout))
+        .map_err(|err| format!("remote: {err}"))
+}
+
+fn local_time_status(timeout: Duration) -> Result<String, String> {
+    let mut command = Command::new("timedatectl");
+    command
+        .args(["show", "-p", "NTPSynchronized", "-p", "NTP", "-p", "CanNTP"])
+        .stdin(Stdio::null());
+    let output = bounded_output_with(&mut command, None, timeout, PROBE_OUTPUT_LIMIT)
+        .map_err(|err| format!("could not check the local clock: {err}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "could not check the local clock ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    String::from_utf8(output.stdout).map_err(|err| format!("invalid local clock status: {err}"))
+}
+
+fn ensure_local_clock() -> Result<(), String> {
+    let status = local_time_status(PROBE_TIMEOUT)?;
+    match time_property(&status, "NTPSynchronized") {
+        Some("yes") => return Ok(()),
+        Some("no") => {}
+        _ => return Err("could not verify whether the local clock is synchronized".into()),
+    }
+    let sync = time_sync_status(&status).map_err(|err| format!("local: {err}"))?;
+    if sync != TimeSync::Running {
+        // Don't start a second service if one was started outside timedatectl.
+        let mut command = Command::new("systemctl");
+        command
+            .args(["is-active", "--quiet"])
+            .args(TIME_SERVICE_UNITS.split_whitespace())
+            .stdin(Stdio::null());
+        let active = bounded_output(command, None)
+            .map_err(|err| format!("could not check for an active local time service: {err}"))?;
+        match active.status.code() {
+            Some(0) => {}
+            Some(3 | 4) if sync == TimeSync::Disabled => {
+                if !confirm("Local clock is unsynchronized. Enable time sync on this computer?")? {
+                    return Err("local time synchronization repair declined".into());
+                }
+                // Local sudo authenticates through the terminal, independently of SSH.
+                let result = Command::new("sudo")
+                    .args(["--", "timedatectl", "set-ntp", "true"])
+                    .status()
+                    .map_err(|err| format!("could not enable local time synchronization: {err}"))?;
+                if !result.success() {
+                    return Err(format!(
+                        "could not enable local time synchronization ({result})"
+                    ));
+                }
+            }
+            Some(3 | 4) => return Err("no supported local time service is available".into()),
+            _ => return Err("could not check for an active local time service".into()),
+        }
+    }
+    println!("Waiting up to 60s for this computer to synchronize");
+    if !wait_for_clock(|timeout| {
+        Ok(time_property(&local_time_status(timeout)?, "NTPSynchronized") == Some("yes"))
+    })? {
+        return Err("the local clock did not synchronize within 60s".into());
+    }
+    println!("Local clock synchronized");
+    Ok(())
 }
 
 fn repair_clock(
@@ -867,19 +940,15 @@ fn repair_clock(
     auth: &Auth,
     enable_ntp: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
+    ensure_local_clock()?;
+    if clock_skew(host, auth, PROBE_TIMEOUT)?.is_none() {
+        println!("{}: clock check passed", host.target());
+        return Ok(());
+    }
     match remote_time_sync(host, auth)? {
         TimeSync::Unavailable => return Err("no supported time service is available".into()),
         TimeSync::Running => println!("{}: time sync already enabled; rechecking", host.target()),
         TimeSync::Disabled => {
-            let mut local = Command::new("timedatectl");
-            local
-                .args(["show", "-p", "NTPSynchronized", "--value"])
-                .stdin(Stdio::null());
-            if !bounded_output(local, None)
-                .is_ok_and(|output| output.status.success() && output.stdout.trim_ascii() == b"yes")
-            {
-                return Err("could not verify that the local clock is synchronized".into());
-            }
             println!(
                 "{}: local clock synchronized; remote NTP disabled",
                 host.target()
@@ -891,17 +960,24 @@ fn repair_clock(
         }
     }
     println!("{}: waiting up to 60s for clocks to agree", host.target());
+    if !wait_for_clock(|timeout| Ok(clock_skew(host, auth, timeout)?.is_none()))? {
+        return Err(format!(
+            "clock still outside the {MAX_CLOCK_SKEW}s tolerance after 60s"
+        ));
+    }
+    println!("{}: clock check passed", host.target());
+    Ok(())
+}
+
+fn wait_for_clock(mut ready: impl FnMut(Duration) -> Result<bool, String>) -> Result<bool, String> {
     let deadline = Instant::now() + CLOCK_SYNC_TIMEOUT;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err(format!(
-                "clock still outside the {MAX_CLOCK_SKEW}s tolerance after 60s"
-            ));
+            return Ok(false);
         }
-        if clock_skew(host, auth, remaining.min(PROBE_TIMEOUT))?.is_none() {
-            println!("{}: clock check passed", host.target());
-            return Ok(());
+        if ready(remaining.min(PROBE_TIMEOUT))? {
+            return Ok(true);
         }
         thread::sleep(CLOCK_SYNC_INTERVAL.min(deadline.saturating_duration_since(Instant::now())));
     }

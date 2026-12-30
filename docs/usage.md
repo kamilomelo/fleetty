@@ -277,12 +277,15 @@ pause (`0` disables it); redirected output never pauses.
 ### Clock recovery
 
 During interactive checks and update preflight, a clock difference over two
-minutes triggers time-sync recovery. If a remote time service is already enabled
-or running, Fleetty rechecks without restarting it. If time sync is disabled,
-Fleetty offers to enable it only when a supported remote service is available
-and `timedatectl` confirms that the local clock is synchronized. The recovery
-prompt defaults to **No**. Approving it uses the usual sudo credentials to run
-`timedatectl set-ntp true` on that host.
+minutes triggers time-sync recovery. Fleetty checks this computer's clock
+first. If local time sync is off and supported, Fleetty offers to enable it.
+Local `sudo` may ask for your computer's password. Fleetty waits for local
+synchronization, then rechecks the host's clock.
+
+If the host still has clock skew and its time service is disabled, Fleetty
+offers to enable it using the usual remote sudo credentials. Fleetty waits
+for running time services without restarting them. Both prompts default to
+**No** and run `timedatectl set-ntp true` only if approved.
 
 Fleetty rechecks the actual clock every five seconds for up to one minute. If
 skew stays above two minutes, or recovery is declined or unavailable, the host is
