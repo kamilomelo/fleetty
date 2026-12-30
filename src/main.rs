@@ -64,7 +64,12 @@ fn run() -> Result<(), String> {
     let path = default_inventory_path()?;
     loop {
         println!("Inventory: {}", path.display());
-        match pretty_menu("Fleetty", &["Run routines", "Edit inventory", "Exit"], None)? {
+        let default = if path.is_file() { 1 } else { 2 };
+        match pretty_menu(
+            "Fleetty",
+            &["Run routines", "Edit inventory", "Exit"],
+            Some(default),
+        )? {
             1 => return run_inventory(&path),
             2 => edit_inventory(&path)?,
             3 => return Ok(()),

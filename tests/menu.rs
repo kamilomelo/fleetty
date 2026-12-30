@@ -20,7 +20,7 @@ fn bare_command_opens_menu_and_creates_private_inventory_for_editing() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    child.stdin.take().unwrap().write_all(b"2\n3\n").unwrap();
+    child.stdin.take().unwrap().write_all(b"\n3\n").unwrap();
     let output = child.wait_with_output().unwrap();
     assert!(output.status.success());
     let banner = format!(
@@ -30,9 +30,9 @@ fn bare_command_opens_menu_and_creates_private_inventory_for_editing() {
     assert!(String::from_utf8_lossy(&output.stderr).starts_with(&banner));
     assert!(String::from_utf8_lossy(&output.stdout).starts_with("Inventory:"));
     assert!(String::from_utf8_lossy(&output.stdout).contains(
-        "╭─ ● Fleetty\n├─ 1. Run routines\n├─ 2. Edit inventory\n├─ 3. Exit\n╰─❯ Choice:"
+        "╭─ ● Fleetty\n├─ 1. Run routines\n├─ 2. Edit inventory\n├─ 3. Exit\n╰─❯ Choice [2]:"
     ));
-    assert!(String::from_utf8_lossy(&output.stdout).contains("Edit inventory"));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Choice [1]:"));
     let directory = config.join("fleetty");
     let inventory = directory.join("inventory.toml");
     assert_eq!(
@@ -50,6 +50,13 @@ fn bare_command_opens_menu_and_creates_private_inventory_for_editing() {
 fn linux_console_uses_ascii_banner() {
     let binary = env!("CARGO_BIN_EXE_fleetty");
     let config = tempfile::tempdir().unwrap();
+    let directory = config.path().join("fleetty");
+    fs::create_dir(&directory).unwrap();
+    fs::write(
+        directory.join("inventory.toml"),
+        "[pcs]\n\"192.0.2.1\" = \"admin\"\n",
+    )
+    .unwrap();
     let mut child = Command::new(binary)
         .env("XDG_CONFIG_HOME", config.path())
         .env("TERM", "linux")
@@ -59,7 +66,12 @@ fn linux_console_uses_ascii_banner() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    child.stdin.take().unwrap().write_all(b"3\n").unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"\n1\n1\nn\n")
+        .unwrap();
     let output = child.wait_with_output().unwrap();
     assert!(output.status.success());
     assert!(
@@ -69,8 +81,9 @@ fn linux_console_uses_ascii_banner() {
         ))
     );
     assert!(String::from_utf8_lossy(&output.stdout).contains(
-        ",- * Fleetty\n|- 1. Run routines\n|- 2. Edit inventory\n|- 3. Exit\n`-> Choice:"
+        ",- * Fleetty\n|- 1. Run routines\n|- 2. Edit inventory\n|- 3. Exit\n`-> Choice [1]:"
     ));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Start read-only checks"));
 }
 
 #[test]
