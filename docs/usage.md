@@ -284,8 +284,9 @@ synchronization, then rechecks the host's clock.
 
 If the host still has clock skew and its time service is disabled, Fleetty
 offers to enable it using the usual remote sudo credentials. Fleetty waits
-for running time services without restarting them. Both prompts default to
-**No** and run `timedatectl set-ntp true` only if approved.
+for running time services without restarting them. Before changing either
+machine, Fleetty shows the proposed command and where it will run. Press
+**Enter** to approve or type `n` to skip.
 
 Fleetty rechecks the actual clock every five seconds for up to one minute. If
 skew stays above two minutes, or recovery is declined or unavailable, the host is

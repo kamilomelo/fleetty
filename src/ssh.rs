@@ -4,7 +4,7 @@ use crate::{
     inventory::Host,
     known_hosts::{self, inventory_known_hosts},
     results::ResultKind,
-    ui::{Color, confirm, interactive, stdout_color},
+    ui::{Color, confirm, confirm_default_yes, interactive, stdout_color},
 };
 use std::{
     collections::HashMap,
@@ -907,7 +907,9 @@ fn ensure_local_clock() -> Result<(), String> {
         match active.status.code() {
             Some(0) => {}
             Some(3 | 4) if sync == TimeSync::Disabled => {
-                if !confirm("Local clock is unsynchronized. Enable time sync on this computer?")? {
+                println!("Local clock is unsynchronized. Proposed command on this computer:");
+                println!("  sudo timedatectl set-ntp true");
+                if !confirm_default_yes("Repair the local clock and recheck?")? {
                     return Err("local time synchronization repair declined".into());
                 }
                 // Local sudo authenticates through the terminal, independently of SSH.
@@ -953,7 +955,9 @@ fn repair_clock(
                 "{}: local clock synchronized; remote NTP disabled",
                 host.target()
             );
-            if !confirm("Enable remote time synchronization and recheck?")? {
+            println!("Proposed command on {}:", host.target());
+            println!("  sudo timedatectl set-ntp true");
+            if !confirm_default_yes("Repair the remote clock and recheck?")? {
                 return Err("time synchronization repair declined".into());
             }
             enable_ntp()?;
