@@ -51,7 +51,7 @@ pub(crate) fn stderr_color(text: &str, color: Color) -> String {
     colorize(text, color, colors_enabled() && io::stderr().is_terminal())
 }
 
-fn menu_marks() -> (&'static str, &'static str) {
+pub(crate) fn menu_marks() -> (&'static str, &'static str) {
     if matches!(env::var("TERM").as_deref(), Ok("linux" | "dumb")) {
         ("|-", "`->")
     } else {

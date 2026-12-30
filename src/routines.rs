@@ -482,7 +482,7 @@ fn check_then_optionally_update(
                 "Interactive — one machine at a time",
                 "Batch — parallel updates",
             ],
-            Some(1),
+            Some(2),
         )? == 2;
     if !batch
         && !confirm(&format!(

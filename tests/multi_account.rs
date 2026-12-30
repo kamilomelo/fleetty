@@ -58,7 +58,7 @@ fn update_reboot_and_shutdown_choose_exactly_one_account() {
 }
 
 #[test]
-fn batch_defaults_to_three_workers_and_automatic_aur_but_requires_confirmation() {
+fn batch_defaults_to_three_workers_automatic_aur_and_starting_on_enter() {
     let inventory = r#"
         [servers]
         "192.0.2.1" = "admin"
@@ -66,13 +66,23 @@ fn batch_defaults_to_three_workers_and_automatic_aur_but_requires_confirmation()
         "192.0.2.3" = "admin"
         "192.0.2.4" = "admin"
     "#;
-    let output = run_with_inventory(inventory, "1\n6\n\n\n\n");
+    let output = run_with_inventory(inventory, "1\n6\n\n\nn\n");
     assert!(output.status.success(), "{:?}", output.stderr);
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(text.contains("Concurrent batch workers [3]:"));
     assert!(text.contains("Skip reviews and install automatically\n╰─❯ Choice [2]:"));
     assert!(text.contains("AUR: automatic, without build-file review"));
-    assert!(text.contains("Start batch update [y/N]:"));
+    assert!(text.contains("╭─ ● Batch update\n├─ 4 machine(s)"));
+    assert!(text.contains("├─ May reboot if packages change (4):\n├─   admin@192.0.2.1"));
+    assert!(text.contains("├─   admin@192.0.2.4\n╰─❯ Start batch update [Y/n]:"));
+    assert!(!text.contains("Batch progress"));
+
+    let output = run_with_inventory(inventory, "1\n6\n\n\n\n");
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("a local terminal is required for the password")
+    );
 }
 
 #[test]

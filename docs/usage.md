@@ -276,9 +276,11 @@ pause (`0` disables it); redirected output never pauses.
 
 ### Batch updates
 
-Choose **Update (batch)**, or choose **Batch** after interactive read-only
-checks. Pick the worker count (default: three, limited by selected regular
-hosts), review reboot permissions, and confirm the batch. Priority machines
+Choose **Update (batch)**, or press **Enter** at **Update mode** after
+interactive read-only checks to accept **2. Batch — parallel updates**.
+Pick the worker count (default: three, limited by selected regular
+hosts) and review reboot permissions. At **Start batch update [Y/n]**, press
+**Enter** to proceed or type `n` to cancel. Priority machines
 run first and must pass, including any reboot verification, before regular
 machines start. Workers take the next machine as they finish.
 

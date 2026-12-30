@@ -8,7 +8,7 @@ use crate::{
         Credentials, batch_aur, batch_boot_id, batch_preflight, batch_ssh, bounded_output,
         connect_batch, package_output, sized_interactive_command,
     },
-    ui::{ask, confirm, confirm_default_yes, interactive, pretty_menu},
+    ui::{ask, confirm_default_yes, interactive, menu_marks, menu_title, pretty_menu},
 };
 use std::{
     collections::HashSet,
@@ -60,14 +60,16 @@ impl Options {
             return Err("interactive AUR review requires a terminal".into());
         }
 
+        menu_title("Batch update");
+        let (line, prompt) = menu_marks();
         println!(
-            "Batch: {} machine(s), up to {workers} background worker(s).",
+            "{line} {} machine(s), up to {workers} background worker(s).",
             hosts.len()
         );
-        println!("Priority machines run first, one at a time.");
-        println!("Official packages: full pacman upgrade using default answers.");
+        println!("{line} Priority machines run first, one at a time.");
+        println!("{line} Official packages: full pacman upgrade using default answers.");
         println!(
-            "AUR: {}. Hosts without a helper run the official upgrade only.",
+            "{line} AUR: {}. Hosts without a helper run the official upgrade only.",
             if automatic_aur {
                 "automatic, without build-file review"
             } else {
@@ -79,18 +81,20 @@ impl Options {
             .filter(|host| reboots.contains(&host.address))
             .map(|host| host.target())
             .collect();
-        println!(
-            "May reboot if packages change: {}",
-            if allowed.is_empty() {
-                "none".into()
-            } else {
-                allowed.join(", ")
+        if allowed.is_empty() {
+            println!("{line} May reboot if packages change: none");
+        } else {
+            println!("{line} May reboot if packages change ({}):", allowed.len());
+            for target in allowed {
+                println!("{line}   {target}");
             }
-        );
-        Ok(confirm("Start batch update")?.then_some(Self {
-            workers,
-            automatic_aur,
-        }))
+        }
+        Ok(
+            confirm_default_yes(&format!("{prompt} Start batch update"))?.then_some(Self {
+                workers,
+                automatic_aur,
+            }),
+        )
     }
 }
 
@@ -155,12 +159,17 @@ enum Event<'a> {
     Complete(Completion),
 }
 
+fn show_progress(host: &Host, message: &str) {
+    println!("{} {}  {message}", menu_marks().0, host.target());
+}
+
 pub(crate) fn run<'a>(
     hosts: &[&'a Host],
     credentials: &Credentials,
     reboots: &HashSet<String>,
     options: Options,
 ) -> Report<'a> {
+    menu_title("Batch progress");
     let mut report = Report {
         results: Vec::new(),
         review: Vec::new(),
@@ -168,7 +177,7 @@ pub(crate) fn run<'a>(
     let (priority, regular) = hosts.split_at(hosts.partition_point(|host| host.priority));
     for (index, host) in priority.iter().enumerate() {
         let event = update_host(host, credentials, reboots, options, |message| {
-            println!("[{}] {message}", host.target());
+            show_progress(host, message);
         });
         let result = match event {
             Event::AwaitingAur(updated) => interactive_aur(updated),
@@ -210,7 +219,7 @@ pub(crate) fn run<'a>(
         drop(send);
         for (index, event) in receive {
             match event {
-                Event::Progress(message) => println!("[{}] {message}", regular[index].target()),
+                Event::Progress(message) => show_progress(regular[index], message),
                 Event::AwaitingAur(updated) => results[index] = Some(interactive_aur(updated)),
                 Event::Complete(result) => results[index] = Some(result),
             }
@@ -284,12 +293,16 @@ fn update_host<'a>(
 }
 
 fn interactive_aur(updated: OfficialUpdated<'_>) -> Completion {
-    let target = updated.host.target();
-    println!(
-        "[{target}] Interactive AUR review ({})",
-        updated.aur.label()
+    let host = updated.host;
+    show_progress(
+        host,
+        &format!("Interactive AUR review ({})", updated.aur.label()),
     );
-    if !confirm_default_yes(&format!("Review AUR updates on {target} now"))? {
+    if !confirm_default_yes(&format!(
+        "{} Review AUR updates on {} now",
+        menu_marks().1,
+        host.target()
+    ))? {
         return Err(Issue::Failed("AUR review deferred; machine left on".into()));
     }
     batch_preflight(updated.host, &updated.auth)?;
@@ -300,7 +313,7 @@ fn interactive_aur(updated: OfficialUpdated<'_>) -> Completion {
     if let Some(issue) = stage_failure(status, "interactive AUR update") {
         return Err(issue);
     }
-    finish(updated, |message| println!("[{target}] {message}"))
+    finish(updated, |message| show_progress(host, message))
 }
 
 fn sudo_command(host: &Host, auth: &Auth, action: &str) -> Command {
