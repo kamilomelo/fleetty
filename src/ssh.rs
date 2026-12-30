@@ -79,8 +79,29 @@ pub(crate) fn ssh(host: &Host, remote: &str, interactive: bool, auth: &Auth) -> 
     ssh_at(host, remote, interactive, auth, &host.dial_address())
 }
 
+pub(crate) fn batch_ssh(host: &Host, remote: &str, terminal: bool, auth: &Auth) -> Command {
+    batch_ssh_at(host, remote, terminal, auth, &host.dial_address())
+}
+
+fn batch_ssh_at(host: &Host, remote: &str, terminal: bool, auth: &Auth, address: &str) -> Command {
+    ssh_with_policy(host, remote, terminal, auth, address, SshPolicy::Batch)
+}
+
 fn ssh_at(host: &Host, remote: &str, interactive: bool, auth: &Auth, address: &str) -> Command {
-    ssh_with_policy(host, remote, interactive, auth, address, false)
+    ssh_with_policy(
+        host,
+        remote,
+        interactive,
+        auth,
+        address,
+        SshPolicy::Configured,
+    )
+}
+
+enum SshPolicy {
+    Configured,
+    Strict,
+    Batch,
 }
 
 fn ssh_with_policy(
@@ -89,7 +110,7 @@ fn ssh_with_policy(
     interactive: bool,
     auth: &Auth,
     address: &str,
-    strict: bool,
+    policy: SshPolicy,
 ) -> Command {
     let mut cmd = Command::new("ssh");
     cmd.args([
@@ -100,8 +121,18 @@ fn ssh_with_policy(
         "-o",
         "NumberOfPasswordPrompts=1",
     ]);
-    if strict || auth.known_hosts().is_some() {
+    if !matches!(policy, SshPolicy::Configured) || auth.known_hosts().is_some() {
         cmd.args(["-o", "StrictHostKeyChecking=yes", "-o", "ControlPath=none"]);
+    }
+    if matches!(policy, SshPolicy::Batch) {
+        cmd.args([
+            "-o",
+            "ServerAliveInterval=15",
+            "-o",
+            "ServerAliveCountMax=3",
+            "-o",
+            "UpdateHostKeys=no",
+        ]);
     }
     if let Some(path) = auth.known_hosts() {
         // OpenSSH expands the variable as a single path after parsing the option.
@@ -149,16 +180,26 @@ fn set_nonblocking(fd: i32) -> io::Result<()> {
     Ok(())
 }
 
-fn read_bounded(pipe: &mut impl Read, buffer: &mut Vec<u8>, limit: usize) -> io::Result<bool> {
+fn read_bounded(
+    pipe: &mut impl Read,
+    buffer: &mut Vec<u8>,
+    limit: usize,
+    keep_tail: bool,
+) -> io::Result<bool> {
     let mut chunk = [0u8; 2048];
     match pipe.read(&mut chunk) {
         Ok(0) => Ok(false),
-        Ok(n) if n > limit.saturating_sub(buffer.len()) => Err(io::Error::new(
+        Ok(n) if !keep_tail && n > limit.saturating_sub(buffer.len()) => Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "remote output exceeded the probe limit",
         )),
         Ok(n) => {
-            buffer.extend_from_slice(&chunk[..n]);
+            if keep_tail {
+                let overflow = (buffer.len() + n).saturating_sub(limit);
+                buffer.drain(..overflow.min(buffer.len()));
+            }
+            let nbytes = n.min(limit);
+            buffer.extend_from_slice(&chunk[n - nbytes..n]);
             Ok(true)
         }
         Err(err)
@@ -176,7 +217,7 @@ fn read_bounded(pipe: &mut impl Read, buffer: &mut Vec<u8>, limit: usize) -> io:
 // Read short, noninteractive SSH commands without trusting the remote process
 // to finish or produce a finite amount of output. Interactive updates and
 // user-entered commands deliberately do not use this watchdog.
-fn bounded_output(mut command: Command, input: Option<&[u8]>) -> io::Result<Output> {
+pub(crate) fn bounded_output(mut command: Command, input: Option<&[u8]>) -> io::Result<Output> {
     bounded_output_with(&mut command, input, PROBE_TIMEOUT, PROBE_OUTPUT_LIMIT)
 }
 
@@ -185,6 +226,21 @@ fn bounded_output_with(
     input: Option<&[u8]>,
     timeout: Duration,
     limit: usize,
+) -> io::Result<Output> {
+    collect_output(command, input, Some(timeout), limit, false)
+}
+
+pub(crate) fn package_output(mut command: Command, input: Option<&[u8]>) -> io::Result<Output> {
+    // Long-running package operations retain only the diagnostic tail.
+    collect_output(&mut command, input, None, PROBE_OUTPUT_LIMIT, true)
+}
+
+fn collect_output(
+    command: &mut Command,
+    input: Option<&[u8]>,
+    timeout: Option<Duration>,
+    limit: usize,
+    keep_tail: bool,
 ) -> io::Result<Output> {
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     if input.is_some() {
@@ -206,7 +262,7 @@ fn bounded_output_with(
         let mut err = Vec::new();
         let (mut out_open, mut err_open) = (true, true);
         loop {
-            if start.elapsed() >= timeout {
+            if timeout.is_some_and(|timeout| start.elapsed() >= timeout) {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "remote SSH command timed out",
@@ -235,10 +291,10 @@ fn bounded_output_with(
                 }
             }
             if out_open {
-                out_open = read_bounded(&mut stdout, &mut out, limit)?;
+                out_open = read_bounded(&mut stdout, &mut out, limit, keep_tail)?;
             }
             if err_open {
-                err_open = read_bounded(&mut stderr, &mut err, limit)?;
+                err_open = read_bounded(&mut stderr, &mut err, limit, keep_tail)?;
             }
             if let Some(status) = child.try_wait()?
                 && !out_open
@@ -268,8 +324,12 @@ fn bounded_output_with(
             if !err_open {
                 fds[1].fd = -1;
             }
-            let remaining = timeout.saturating_sub(start.elapsed());
-            let wait = remaining.min(Duration::from_millis(50)).as_millis() as i32;
+            let interval = Duration::from_millis(50);
+            let wait = timeout
+                .map_or(interval, |limit| {
+                    interval.min(limit.saturating_sub(start.elapsed()))
+                })
+                .as_millis() as i32;
             let polled = unsafe { libc::poll(fds.as_mut_ptr(), 2, wait) };
             if polled < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
                 return Err(io::Error::last_os_error());
@@ -378,7 +438,20 @@ fn connect(host: &Host, auth: &Auth) -> Result<String, ConnectError> {
         } else {
             1
         };
-        connect_at(host, auth, address, attempts)
+        connect_at(host, auth, address, attempts, || {
+            probe_hostname(host, auth, address)
+        })
+    })
+}
+
+pub(crate) fn connect_batch(host: &Host, auth: &Auth) -> Result<String, ConnectError> {
+    connect_with(host, |address| {
+        connect_at(host, auth, address, 1, || {
+            bounded_output(
+                batch_ssh_at(host, "cat /proc/sys/kernel/hostname", false, auth, address),
+                None,
+            )
+        })
     })
 }
 
@@ -412,7 +485,11 @@ fn probe_hostname(host: &Host, auth: &Auth, address: &str) -> io::Result<Output>
             false,
             auth,
             address,
-            strict,
+            if strict {
+                SshPolicy::Strict
+            } else {
+                SshPolicy::Configured
+            },
         )
     };
     let output = bounded_output(ssh_probe(false), None)?;
@@ -458,9 +535,10 @@ fn connect_at(
     auth: &Auth,
     address: &str,
     attempts: usize,
+    mut probe: impl FnMut() -> io::Result<Output>,
 ) -> Result<String, ConnectError> {
     for attempt in 1..=attempts {
-        let output = match probe_hostname(host, auth, address) {
+        let output = match probe() {
             Ok(output) => output,
             Err(err) if err.kind() == io::ErrorKind::TimedOut && attempt < attempts => {
                 continue;
@@ -686,6 +764,21 @@ pub(crate) fn boot_id(host: &Host, auth: &Auth) -> Result<String, String> {
     })
 }
 
+pub(crate) fn batch_boot_id(host: &Host, auth: &Auth) -> Result<String, String> {
+    boot_id_with(host, auth.known_hosts(), |address| {
+        bounded_output(
+            batch_ssh_at(
+                host,
+                "cat /proc/sys/kernel/random/boot_id",
+                false,
+                auth,
+                address,
+            ),
+            None,
+        )
+    })
+}
+
 fn boot_id_with(
     host: &Host,
     known_hosts: Option<&Path>,
@@ -729,9 +822,19 @@ fn boot_id_with(
     Err("could not read boot ID: all addresses unreachable".into())
 }
 
+const DETECT_AUR: &str = "if command -v paru >/dev/null 2>&1; then echo paru; \
+                          elif command -v yay >/dev/null 2>&1; then echo yay; else echo none; fi";
+
 pub(crate) fn detect_aur(host: &Host, auth: &Auth) -> Result<Aur, String> {
-    let output = bounded_output(ssh(host, "if command -v paru >/dev/null 2>&1; then echo paru; elif command -v yay >/dev/null 2>&1; then echo yay; else echo none; fi", false, auth), None)
-        .map_err(|e| e.to_string())?;
+    aur_from(ssh(host, DETECT_AUR, false, auth), host)
+}
+
+pub(crate) fn batch_aur(host: &Host, auth: &Auth) -> Result<Aur, String> {
+    aur_from(batch_ssh(host, DETECT_AUR, false, auth), host)
+}
+
+fn aur_from(command: Command, host: &Host) -> Result<Aur, String> {
+    let output = bounded_output(command, None).map_err(|err| err.to_string())?;
     if !output.status.success() {
         return Err(format!("{}: could not detect AUR helper", host.target()));
     }
@@ -761,7 +864,8 @@ pub(crate) fn preflight(
     auth: &Auth,
     enable_ntp: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), PreflightError> {
-    check_pacman_lock(host, auth).map_err(PreflightError::Check)?;
+    let lock = || ssh(host, CHECK_LOCK, false, auth);
+    check_pacman_lock(lock()).map_err(PreflightError::Check)?;
     let Some(skew) = clock_skew(host, auth, PROBE_TIMEOUT).map_err(PreflightError::Check)? else {
         return Ok(());
     };
@@ -776,15 +880,23 @@ pub(crate) fn preflight(
     println!("{}: {message}", host.target());
     repair_clock(host, auth, enable_ntp)
         .map_err(|err| PreflightError::Clock(format!("{message}; {err}")))?;
-    check_pacman_lock(host, auth).map_err(PreflightError::Check)
+    check_pacman_lock(lock()).map_err(PreflightError::Check)
 }
 
-fn check_pacman_lock(host: &Host, auth: &Auth) -> Result<(), String> {
-    let lock = bounded_output(
-        ssh(host, "test ! -e /var/lib/pacman/db.lck", false, auth),
-        None,
-    )
-    .map_err(|e| format!("pacman lock check: {e}"))?;
+const CHECK_LOCK: &str = "test ! -e /var/lib/pacman/db.lck";
+
+pub(crate) fn batch_preflight(host: &Host, auth: &Auth) -> Result<(), String> {
+    check_pacman_lock(batch_ssh(host, CHECK_LOCK, false, auth))?;
+    if let Some(skew) = measure_clock(batch_ssh(host, "date +%s", false, auth), PROBE_TIMEOUT)? {
+        return Err(format!(
+            "clock differs by at least {skew}s (maximum allowed {MAX_CLOCK_SKEW}s); requires interactive review"
+        ));
+    }
+    Ok(())
+}
+
+fn check_pacman_lock(command: Command) -> Result<(), String> {
+    let lock = bounded_output(command, None).map_err(|e| format!("pacman lock check: {e}"))?;
     if !lock.status.success() {
         return Err("pacman database is locked or the lock check failed".into());
     }
@@ -792,17 +904,16 @@ fn check_pacman_lock(host: &Host, auth: &Auth) -> Result<(), String> {
 }
 
 fn clock_skew(host: &Host, auth: &Auth, timeout: Duration) -> Result<Option<u64>, String> {
+    measure_clock(ssh(host, "date +%s", false, auth), timeout)
+}
+
+fn measure_clock(mut command: Command, timeout: Duration) -> Result<Option<u64>, String> {
     // `timedatectl` can report "no" for hosts using a different time service.
     // Compare the actual remote clock against this computer instead, accounting
     // for the time spent establishing the SSH connection.
     let before = unix_time()?;
-    let clock = bounded_output_with(
-        &mut ssh(host, "date +%s", false, auth),
-        None,
-        timeout,
-        PROBE_OUTPUT_LIMIT,
-    )
-    .map_err(|e| format!("remote clock check: {e}"))?;
+    let clock = bounded_output_with(&mut command, None, timeout, PROBE_OUTPUT_LIMIT)
+        .map_err(|e| format!("remote clock check: {e}"))?;
     let after = unix_time()?;
     if !clock.status.success() {
         return Err(format!(
@@ -1537,6 +1648,23 @@ mod tests {
                 .kind(),
             io::ErrorKind::InvalidData
         );
+    }
+
+    #[test]
+    fn package_output_drains_large_streams_and_keeps_the_diagnostic_tail() {
+        let mut command = Command::new("sh");
+        command.args([
+            "-c",
+            "i=0; while [ \"$i\" -lt 2048 ]; do \
+             printf '0123456789'; printf '9876543210' >&2; i=$((i+1)); done; \
+             printf 'done'; printf 'error detail' >&2",
+        ]);
+        let output = package_output(command, None).unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout.len(), PROBE_OUTPUT_LIMIT);
+        assert_eq!(output.stderr.len(), PROBE_OUTPUT_LIMIT);
+        assert!(output.stdout.ends_with(b"done"));
+        assert!(output.stderr.ends_with(b"error detail"));
     }
 
     #[test]

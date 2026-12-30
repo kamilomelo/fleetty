@@ -33,4 +33,14 @@ impl Aur {
             Self::None => "echo '[fleetty] AUR NOT checked: no paru or yay detected'; true",
         }
     }
+
+    pub(crate) fn automatic_command(self) -> Option<&'static str> {
+        match self {
+            Self::Paru => Some("paru -Sua --skipreview --noconfirm --nosudoloop --sudoflags=-n"),
+            Self::Yay => Some(
+                "yay -Sua --noconfirm --answerdiff None --answeredit None --answerclean None --sudoflags=-n",
+            ),
+            Self::None => None,
+        }
+    }
 }

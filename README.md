@@ -73,8 +73,10 @@ defaults, see [selection presets](docs/usage.md#selection-presets).
 - Keep passwords out of the inventory. Fleetty prompts for credentials at runtime.
 - Review SSH fingerprints. **Enter accepts a new or changed key** when prompted.
   If a change is unexpected, type `n` to skip the host.
-- Updates require `sudo` and run interactively with `pacman` and, if available,
-  `paru` or `yay`. Review reboot permissions before starting.
+- Updates require `sudo` and use `pacman` plus `paru` or `yay` when available.
+  Review reboot permissions before starting.
+- Choose [Update (batch)](docs/usage.md#batch-updates) to update multiple
+  machines in parallel with optional interactive AUR review.
 
 [Example inventory](inventory.example.toml) · [Usage guide](docs/usage.md)
 

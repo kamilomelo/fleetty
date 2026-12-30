@@ -274,6 +274,32 @@ pause (`0` disables it); redirected output never pauses.
    selected account, as its SSH user. It does not elevate with sudo for you;
    use only commands you trust.
 
+### Batch updates
+
+Choose **Update (batch)**, or choose **Batch** after interactive read-only
+checks. Pick the worker count (default: three, limited by selected regular
+hosts), review reboot permissions, and confirm the batch. Priority machines
+run first and must pass, including any reboot verification, before regular
+machines start. Workers take the next machine as they finish.
+
+- Official packages use `pacman -Syu --noconfirm`. Fleetty checks the package
+  lock and clock first. Unknown or changed SSH keys, clock repairs, and
+  rejected credentials go to review without prompting in the background.
+- AUR option **2**, the default, skips Paru/Yay build-file review and accepts
+  default answers. Enable the batch only if you trust those packages and their
+  updates. AUR receives no password or Fleetty sudo timestamp; automatic
+  installs requiring elevation need existing noninteractive sudo permission.
+  If the helper can't proceed, review the host interactively.
+- AUR option **1** makes one review available in the foreground at a time.
+  Background workers can continue official updates during the review. Decline
+  a review to leave that host on and flag it. A host with foreign packages
+  but no AUR helper also stays on for review.
+- Fleetty reuses the run's SSH and sudo credentials for its own commands.
+  Package commands have no short probe deadline; SSH keepalives detect a lost
+  connection. Interrupted updates are marked **outcome unknown** and are not
+  retried automatically. A machine reboots only after successful updates,
+  a change in installed packages, and approval to reboot.
+
 ### Clock recovery
 
 During interactive checks and update preflight, a clock difference over two

@@ -58,6 +58,24 @@ fn update_reboot_and_shutdown_choose_exactly_one_account() {
 }
 
 #[test]
+fn batch_defaults_to_three_workers_and_automatic_aur_but_requires_confirmation() {
+    let inventory = r#"
+        [servers]
+        "192.0.2.1" = "admin"
+        "192.0.2.2" = "admin"
+        "192.0.2.3" = "admin"
+        "192.0.2.4" = "admin"
+    "#;
+    let output = run_with_inventory(inventory, "1\n6\n\n\n\n");
+    assert!(output.status.success(), "{:?}", output.stderr);
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("Concurrent batch workers [3]:"));
+    assert!(text.contains("Skip reviews and install automatically\n╰─❯ Choice [2]:"));
+    assert!(text.contains("AUR: automatic, without build-file review"));
+    assert!(text.contains("Start batch update [y/N]:"));
+}
+
+#[test]
 fn multiple_ips_are_one_machine_with_one_chosen_update_account() {
     let inventory = "[servers]\n\"192.0.2.1\" = { fallback_ips = [\"192.0.2.2\", \"192.0.2.3\"], users = [\"admin\", \"user\"] }\n";
     let output = run_with_inventory(inventory, "1\n2\n2\nn\n");

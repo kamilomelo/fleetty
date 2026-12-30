@@ -1,6 +1,7 @@
 use crate::{
     aur::Aur,
     auth::Auth,
+    batch,
     inventory::{Host, load_hosts},
     kartouche::{Steps, Style},
     picker::{self, Preset},
@@ -115,14 +116,15 @@ pub(crate) fn run_inventory(path: &Path) -> Result<(), String> {
             "Reboot (parallel, verify)",
             "Shutdown (parallel)",
             "Run command (sequential)",
+            "Update (batch)",
         ],
         Some(1),
     )?;
     let selected = match routine {
-        2..=4 => choose_action_accounts(
+        2..=4 | 6 => choose_action_accounts(
             &selected,
             match routine {
-                2 => "update",
+                2 | 6 => "update",
                 3 => "reboot",
                 _ => "shut down",
             },
@@ -138,11 +140,20 @@ pub(crate) fn run_inventory(path: &Path) -> Result<(), String> {
             .collect::<Vec<_>>()
             .join(", ")
     );
-    let update_reboots = if routine == 2 && interactive() {
+    let mut update_reboots = if matches!(routine, 2 | 6) && interactive() {
         let Some(allowed) = picker::reboots(&selected, &preset)? else {
             return Ok(());
         };
         Some(allowed)
+    } else {
+        None
+    };
+    let batch = if routine == 6 {
+        let reboots = update_reboot_permissions(&selected, update_reboots.take())?;
+        let Some(options) = batch::Options::choose(&selected, &reboots)? else {
+            return Ok(());
+        };
+        Some((options, reboots))
     } else {
         None
     };
@@ -152,6 +163,7 @@ pub(crate) fn run_inventory(path: &Path) -> Result<(), String> {
         3 => confirm("Continue to reboot confirmation"),
         4 => confirm("Continue to shutdown confirmation"),
         5 => confirm("Continue to command entry"),
+        6 => Ok(true),
         _ => unreachable!(),
     }?;
     if !confirmed {
@@ -181,10 +193,18 @@ pub(crate) fn run_inventory(path: &Path) -> Result<(), String> {
         return check_then_optionally_update(&selected, &mut credentials, &preset);
     }
     let results = match routine {
-        2 => run_updates(&selected, &mut credentials, update_reboots)?,
+        2 => run_updates(
+            &selected,
+            &mut credentials,
+            &update_reboot_permissions(&selected, update_reboots)?,
+        )?,
         3 => run_reboot(&selected, &mut credentials)?,
         4 => run_shutdown(&selected, &mut credentials)?,
         5 => run_commands(&selected, command.as_deref().unwrap(), &mut credentials),
+        6 => {
+            let (options, reboots) = batch.expect("batch configuration");
+            run_batch(&selected, &mut credentials, &reboots, options)?
+        }
         _ => unreachable!(),
     };
     print_results(&results);
@@ -460,10 +480,21 @@ fn check_then_optionally_update(
             .collect::<Vec<_>>()
             .join(", ")
     );
-    if !confirm(&format!(
-        "Update these {} checked host(s); reboot only if packages change, in this order",
-        ready.len()
-    ))? {
+    let batch = interactive()
+        && pretty_menu(
+            "Update mode",
+            &[
+                "Interactive — one machine at a time",
+                "Batch — parallel updates",
+            ],
+            Some(1),
+        )? == 2;
+    if !batch
+        && !confirm(&format!(
+            "Update these {} checked host(s); reboot only if packages change, in this order",
+            ready.len()
+        ))?
+    {
         return report_attention(&checked);
     }
     let reboots = if interactive() {
@@ -474,11 +505,20 @@ fn check_then_optionally_update(
     } else {
         None
     };
+    let reboots = update_reboot_permissions(&ready, reboots)?;
+    let batch_results = if batch {
+        let Some(options) = batch::Options::choose(&ready, &reboots)? else {
+            return report_attention(&checked);
+        };
+        run_batch(&ready, credentials, &reboots, options)?
+    } else {
+        run_updates(&ready, credentials, &reboots)?
+    };
     let mut results: Vec<_> = checked
         .into_iter()
         .filter(|(_, result)| !matches!(result, ResultKind::Done))
         .collect();
-    results.extend(run_updates(&ready, credentials, reboots)?);
+    results.extend(batch_results);
     print_results(&results);
     report_attention(&results)
 }
@@ -491,24 +531,49 @@ struct PendingReboot {
     requested: Instant,
 }
 
+fn update_reboot_permissions(
+    hosts: &[&Host],
+    update_reboots: Option<HashSet<String>>,
+) -> Result<HashSet<String>, String> {
+    if let Some(allowed) = update_reboots {
+        return Ok(allowed);
+    }
+    let mut allowed = choose_personal_reboots(hosts)?;
+    allowed.extend(
+        hosts
+            .iter()
+            .filter(|host| !host.personal)
+            .map(|host| host.address.clone()),
+    );
+    Ok(allowed)
+}
+
+fn run_batch(
+    hosts: &[&Host],
+    credentials: &mut Credentials,
+    reboots: &HashSet<String>,
+    options: batch::Options,
+) -> Result<Vec<(String, ResultKind)>, String> {
+    let mut report = batch::run(hosts, credentials, reboots, options);
+    if interactive() && !report.review.is_empty() {
+        print_results(&report.results);
+        if confirm("Review flagged machines interactively now")? {
+            for (index, host) in report.review {
+                if confirm(&format!("Review and retry {} interactively", host.target()))? {
+                    let result = run_updates(&[host], credentials, reboots)?;
+                    report.results[index] = result.into_iter().next().expect("single-host review");
+                }
+            }
+        }
+    }
+    Ok(report.results)
+}
+
 fn run_updates(
     hosts: &[&Host],
     credentials: &mut Credentials,
-    update_reboots: Option<HashSet<String>>,
+    reboots: &HashSet<String>,
 ) -> Result<Vec<(String, ResultKind)>, String> {
-    let reboots = match update_reboots {
-        Some(allowed) => allowed,
-        None => {
-            let mut allowed = choose_personal_reboots(hosts)?;
-            allowed.extend(
-                hosts
-                    .iter()
-                    .filter(|h| !h.personal)
-                    .map(|h| h.address.clone()),
-            );
-            allowed
-        }
-    };
     let mut results = Vec::new();
     let mut pending = Vec::new();
     let mut steps = start_host_steps("update", hosts);
@@ -625,35 +690,47 @@ fn verify_reboot_with(
     host: &Host,
     before: &str,
     requested: Instant,
-    mut read_boot_id: impl FnMut() -> Result<String, String>,
+    read_boot_id: impl FnMut() -> Result<String, String>,
 ) -> ResultKind {
+    if wait_for_reboot(before, requested, read_boot_id) {
+        println!(
+            "{}",
+            stdout_color(
+                &format!("{} rebooted and SSH is available.", host.target()),
+                Color::Green
+            )
+        );
+        ResultKind::Done
+    } else {
+        eprintln!(
+            "{}",
+            stderr_color(
+                &format!(
+                    "{}: reboot not confirmed within {} seconds",
+                    host.target(),
+                    REBOOT_TIMEOUT.as_secs()
+                ),
+                Color::Red,
+            )
+        );
+        ResultKind::Failed
+    }
+}
+
+pub(crate) fn wait_for_reboot(
+    before: &str,
+    requested: Instant,
+    mut read_boot_id: impl FnMut() -> Result<String, String>,
+) -> bool {
     loop {
         // Try immediately, even when other updates took longer than the timeout.
         if let Ok(after) = read_boot_id()
             && after != before
         {
-            println!(
-                "{}",
-                stdout_color(
-                    &format!("{} rebooted and SSH is available.", host.target()),
-                    Color::Green
-                )
-            );
-            return ResultKind::Done;
+            return true;
         }
         if requested.elapsed() >= REBOOT_TIMEOUT {
-            eprintln!(
-                "{}",
-                stderr_color(
-                    &format!(
-                        "{}: reboot not confirmed within {} seconds",
-                        host.target(),
-                        REBOOT_TIMEOUT.as_secs()
-                    ),
-                    Color::Red,
-                )
-            );
-            return ResultKind::Failed;
+            return false;
         }
         thread::sleep(
             Duration::from_secs(5).min(REBOOT_TIMEOUT.saturating_sub(requested.elapsed())),
