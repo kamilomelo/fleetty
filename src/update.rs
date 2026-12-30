@@ -260,6 +260,16 @@ fn interactive_update(
     }
 }
 
+fn repair_shell(host: &Host, auth: &Auth) {
+    let _ = ssh(
+        host,
+        &sized_interactive_command("exec ${SHELL:-/bin/sh} -l"),
+        true,
+        auth,
+    )
+    .status();
+}
+
 pub(crate) fn update(
     host: &Host,
     auth: &Auth,
@@ -285,15 +295,7 @@ pub(crate) fn update(
                 "Skip and flag",
             ],
         )? {
-            1 => {
-                let _ = ssh(
-                    host,
-                    &sized_interactive_command("exec ${SHELL:-/bin/sh} -l"),
-                    true,
-                    auth,
-                )
-                .status();
-            }
+            1 => repair_shell(host, auth),
             2 => (),
             3 => return Ok(UpdateOutcome::Complete(ResultKind::Failed)),
             _ => unreachable!(),
@@ -375,13 +377,7 @@ pub(crate) fn update(
         )? {
             1 => continue,
             2 => {
-                let _ = ssh(
-                    host,
-                    &sized_interactive_command("exec ${SHELL:-/bin/sh} -l"),
-                    true,
-                    auth,
-                )
-                .status();
+                repair_shell(host, auth);
                 continue;
             }
             3 => return Ok(UpdateOutcome::Complete(ResultKind::Failed)),
@@ -479,32 +475,45 @@ mod tests {
         assert!(!passwordless.on_marker(Marker::Need).unwrap());
     }
 
+    const MOCK_SUDO: &str = r#"#!/bin/sh
+    case "$1" in
+      -n|-k) exit 0 ;;
+      reboot) touch "$FLEETTY_TEST_REBOOT" ;;
+      *) exec "$@" ;;
+    esac
+    "#;
+
+    fn mock_update(
+        dir: &std::path::Path,
+        aur: Aur,
+        reboot: bool,
+        scripts: &[(&str, &str)],
+    ) -> Command {
+        use std::os::unix::fs::PermissionsExt;
+        for &(name, script) in scripts {
+            let path = dir.join(name);
+            fs::write(&path, script).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let mut command = Command::new("sh");
+        command.arg("-c").arg(update_script(aur, reboot)).env(
+            "PATH",
+            format!("{}:{}", dir.display(), env::var("PATH").unwrap()),
+        );
+        command
+    }
+
     #[test]
     fn personal_update_never_reboots_without_permission_even_when_changed() {
-        use std::os::unix::fs::PermissionsExt;
         for (changed, reboot) in [(false, false), (false, true), (true, false), (true, true)] {
             let dir = tempfile::tempdir().unwrap();
-            for (name, script) in [
+            let result = mock_update(dir.path(), Aur::None, reboot, &[
                 (
                     "pacman",
                     "#!/bin/sh\ncase \"$1\" in\n-Q) if [ -f \"$FLEETTY_TEST_STATE\" ]; then echo 'pkg 2.0'; else echo 'pkg 1.0'; fi;;\n-Syu) if [ \"$FLEETTY_TEST_CHANGE\" = 1 ]; then touch \"$FLEETTY_TEST_STATE\"; fi;;\n*) exit 1;;\nesac\n",
                 ),
-                (
-                    "sudo",
-                    "#!/bin/sh\ncase \"$1\" in\n-n|-k) exit 0;;\nreboot) touch \"$FLEETTY_TEST_REBOOT\";;\n*) exec \"$@\";;\nesac\n",
-                ),
-            ] {
-                let path = dir.path().join(name);
-                fs::write(&path, script).unwrap();
-                fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
-            }
-            let result = Command::new("sh")
-                .arg("-c")
-                .arg(update_script(Aur::None, reboot))
-                .env(
-                    "PATH",
-                    format!("{}:{}", dir.path().display(), env::var("PATH").unwrap()),
-                )
+                ("sudo", MOCK_SUDO),
+            ])
                 .env("FLEETTY_TEST_STATE", dir.path().join("state"))
                 .env("FLEETTY_TEST_REBOOT", dir.path().join("reboot"))
                 .env("FLEETTY_TEST_CHANGE", if changed { "1" } else { "0" })
@@ -532,33 +541,18 @@ mod tests {
 
     #[test]
     fn aur_failure_blocks_reboot() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
-        for (name, script) in [
+        let output = mock_update(dir.path(), Aur::Paru, true, &[
             (
                 "pacman",
                 "#!/bin/sh\ncase \"$1\" in\n-Q) echo 'pkg 1.0';;\n-Syu) exit 0;;\nesac\n",
             ),
-            (
-                "sudo",
-                "#!/bin/sh\ncase \"$1\" in\n-n|-k) exit 0;;\nreboot) touch \"$FLEETTY_TEST_REBOOT\";;\n*) exec \"$@\";;\nesac\n",
-            ),
+            ("sudo", MOCK_SUDO),
             (
                 "paru",
                 "#!/bin/sh\n[ \"$1\" = '-Sua' ] || exit 2\necho 'AUR update failed' >&2\nexit 1\n",
             ),
-        ] {
-            let path = dir.path().join(name);
-            fs::write(&path, script).unwrap();
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
-        }
-        let output = Command::new("sh")
-            .arg("-c")
-            .arg(update_script(Aur::Paru, true))
-            .env(
-                "PATH",
-                format!("{}:{}", dir.path().display(), env::var("PATH").unwrap()),
-            )
+        ])
             .env("FLEETTY_TEST_REBOOT", dir.path().join("reboot"))
             .output()
             .unwrap();
@@ -569,53 +563,46 @@ mod tests {
 
     #[test]
     fn aur_stage_starts_without_fleetty_sudo_timestamp() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
-        for (name, script) in [
-            (
-                "pacman",
-                r#"#!/bin/sh
+        let result = mock_update(
+            dir.path(),
+            Aur::Paru,
+            true,
+            &[
+                (
+                    "pacman",
+                    r#"#!/bin/sh
     [ "$1" = -Q ] && { echo 'pkg 1.0'; exit 0; }
     [ "$1" = -Syu ] && exit 0
     exit 1
     "#,
-            ),
-            (
-                "sudo",
-                r#"#!/bin/sh
+                ),
+                (
+                    "sudo",
+                    r#"#!/bin/sh
     case "$1" in
       -n) [ ! -f "$FLEETTY_TEST_SUDO_INVALIDATED" ] ;;
       -k) touch "$FLEETTY_TEST_SUDO_INVALIDATED" ;;
       *) exec "$@" ;;
     esac
     "#,
-            ),
-            (
-                "paru",
-                r#"#!/bin/sh
+                ),
+                (
+                    "paru",
+                    r#"#!/bin/sh
     [ "$1" = -Sua ] || exit 2
     if sudo -n -v; then echo 'AUR inherited Fleetty sudo timestamp' >&2; exit 3; fi
     echo 'AUR ran without cached sudo'
     "#,
-            ),
-        ] {
-            let path = dir.path().join(name);
-            fs::write(&path, script).unwrap();
-            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
-        }
-        let result = Command::new("sh")
-            .arg("-c")
-            .arg(update_script(Aur::Paru, true))
-            .env(
-                "PATH",
-                format!("{}:{}", dir.path().display(), env::var("PATH").unwrap()),
-            )
-            .env(
-                "FLEETTY_TEST_SUDO_INVALIDATED",
-                dir.path().join("invalidated"),
-            )
-            .output()
-            .unwrap();
+                ),
+            ],
+        )
+        .env(
+            "FLEETTY_TEST_SUDO_INVALIDATED",
+            dir.path().join("invalidated"),
+        )
+        .output()
+        .unwrap();
         assert!(
             result.status.success(),
             "{}",
@@ -627,52 +614,36 @@ mod tests {
 
     #[test]
     fn successful_aur_update_still_reboots_after_package_changes() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
-        for (name, script) in [
-            (
-                "pacman",
-                r#"#!/bin/sh
+        let result = mock_update(
+            dir.path(),
+            Aur::Paru,
+            true,
+            &[
+                (
+                    "pacman",
+                    r#"#!/bin/sh
     case "$1" in
       -Q) if [ -f "$FLEETTY_TEST_UPDATED" ]; then echo 'pkg 2.0'; else echo 'pkg 1.0'; fi ;;
       -Syu) exit 0 ;;
       *) exit 1 ;;
     esac
     "#,
-            ),
-            (
-                "sudo",
-                r#"#!/bin/sh
-    case "$1" in
-      -n|-k) exit 0 ;;
-      reboot) touch "$FLEETTY_TEST_REBOOT" ;;
-      *) exec "$@" ;;
-    esac
-    "#,
-            ),
-            (
-                "paru",
-                r#"#!/bin/sh
+                ),
+                ("sudo", MOCK_SUDO),
+                (
+                    "paru",
+                    r#"#!/bin/sh
     [ "$1" = -Sua ] || exit 1
     touch "$FLEETTY_TEST_UPDATED"
     "#,
-            ),
-        ] {
-            let path = dir.path().join(name);
-            fs::write(&path, script).unwrap();
-            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
-        }
-        let result = Command::new("sh")
-            .arg("-c")
-            .arg(update_script(Aur::Paru, true))
-            .env(
-                "PATH",
-                format!("{}:{}", dir.path().display(), env::var("PATH").unwrap()),
-            )
-            .env("FLEETTY_TEST_UPDATED", dir.path().join("updated"))
-            .env("FLEETTY_TEST_REBOOT", dir.path().join("reboot"))
-            .output()
-            .unwrap();
+                ),
+            ],
+        )
+        .env("FLEETTY_TEST_UPDATED", dir.path().join("updated"))
+        .env("FLEETTY_TEST_REBOOT", dir.path().join("reboot"))
+        .output()
+        .unwrap();
         assert!(
             result.status.success(),
             "{}",

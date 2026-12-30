@@ -76,7 +76,14 @@ impl std::fmt::Display for ConnectError {
 }
 
 pub(crate) fn ssh(host: &Host, remote: &str, interactive: bool, auth: &Auth) -> Command {
-    ssh_at(host, remote, interactive, auth, &host.dial_address())
+    ssh_with_policy(
+        host,
+        remote,
+        interactive,
+        auth,
+        &host.dial_address(),
+        SshPolicy::Configured,
+    )
 }
 
 pub(crate) fn batch_ssh(host: &Host, remote: &str, terminal: bool, auth: &Auth) -> Command {
@@ -87,17 +94,7 @@ fn batch_ssh_at(host: &Host, remote: &str, terminal: bool, auth: &Auth, address:
     ssh_with_policy(host, remote, terminal, auth, address, SshPolicy::Batch)
 }
 
-fn ssh_at(host: &Host, remote: &str, interactive: bool, auth: &Auth, address: &str) -> Command {
-    ssh_with_policy(
-        host,
-        remote,
-        interactive,
-        auth,
-        address,
-        SshPolicy::Configured,
-    )
-}
-
+#[derive(Clone, Copy)]
 enum SshPolicy {
     Configured,
     Strict,
@@ -750,30 +747,18 @@ fn prepare_sudo_with(
 }
 
 pub(crate) fn boot_id(host: &Host, auth: &Auth) -> Result<String, String> {
-    boot_id_with(host, auth.known_hosts(), |address| {
-        bounded_output(
-            ssh_at(
-                host,
-                "cat /proc/sys/kernel/random/boot_id",
-                false,
-                auth,
-                address,
-            ),
-            None,
-        )
-    })
+    read_boot_id(host, auth, SshPolicy::Configured)
 }
 
 pub(crate) fn batch_boot_id(host: &Host, auth: &Auth) -> Result<String, String> {
+    read_boot_id(host, auth, SshPolicy::Batch)
+}
+
+fn read_boot_id(host: &Host, auth: &Auth, policy: SshPolicy) -> Result<String, String> {
+    const READ_ID: &str = "cat /proc/sys/kernel/random/boot_id";
     boot_id_with(host, auth.known_hosts(), |address| {
         bounded_output(
-            batch_ssh_at(
-                host,
-                "cat /proc/sys/kernel/random/boot_id",
-                false,
-                auth,
-                address,
-            ),
+            ssh_with_policy(host, READ_ID, false, auth, address, policy),
             None,
         )
     })
@@ -1154,6 +1139,14 @@ mod tests {
     use std::os::unix::process::ExitStatusExt;
     use std::{collections::HashMap, fs, process::Command};
 
+    fn test_credentials() -> Credentials {
+        Credentials {
+            shared: Arc::new(Auth::for_test(b"shared")),
+            alternate: HashMap::new(),
+            sudo_alternate: HashMap::new(),
+        }
+    }
+
     fn multi_ip_host() -> Host {
         let inventory: Inventory = toml::from_str(
             "[pcs]\n\"192.0.2.1\" = { fallback_ips = [\"192.0.2.2\", \"192.0.2.3\"], users = \"admin\" }",
@@ -1253,16 +1246,7 @@ mod tests {
 
     #[test]
     fn ssh_uses_configured_host_key_policy() {
-        let host = Host {
-            address: "192.0.2.1".into(),
-            fallback_ips: vec![],
-            active_address: Default::default(),
-            user: "admin".into(),
-            groups: vec![],
-            priority: false,
-            personal: false,
-            preselect: true,
-        };
+        let host = Host::for_test("admin");
         let auth = Auth::for_test(b"test-secret");
         let args: Vec<_> = ssh(&host, "true", false, &auth)
             .get_args()
@@ -1373,16 +1357,7 @@ mod tests {
 
     #[test]
     fn changed_host_key_guidance_is_specific_and_never_removes_keys() {
-        let host = Host {
-            address: "192.0.2.1".into(),
-            fallback_ips: vec![],
-            active_address: Default::default(),
-            user: "admin".into(),
-            groups: vec![],
-            priority: false,
-            personal: false,
-            preselect: true,
-        };
+        let host = Host::for_test("admin");
         let warning = "WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!\nSHA256:example\nHost key verification failed.";
         let guidance = host_key_guidance(Some(255), warning, &host.user, &host.address, None);
         assert!(guidance.contains("Verify the replacement key for 192.0.2.1"));
@@ -1420,20 +1395,10 @@ mod tests {
 
     #[test]
     fn alternate_password_is_tried_once_and_remembered_per_account() {
-        let mut credentials = Credentials {
-            shared: Arc::new(Auth::for_test(b"shared")),
-            alternate: HashMap::new(),
-            sudo_alternate: HashMap::new(),
-        };
+        let mut credentials = test_credentials();
         let admin = Host {
-            address: "192.0.2.1".into(),
-            fallback_ips: vec![],
-            active_address: Default::default(),
-            user: "admin".into(),
             groups: vec!["servers".into()],
-            priority: false,
-            personal: false,
-            preselect: true,
+            ..Host::for_test("admin")
         };
         let deploy = Host {
             user: "deploy".into(),
@@ -1481,20 +1446,10 @@ mod tests {
 
     #[test]
     fn key_login_can_use_a_separate_sudo_password_without_affecting_other_accounts() {
-        let mut credentials = Credentials {
-            shared: Arc::new(Auth::for_test(b"shared")),
-            alternate: HashMap::new(),
-            sudo_alternate: HashMap::new(),
-        };
+        let mut credentials = test_credentials();
         let host = Host {
-            address: "192.0.2.1".into(),
-            fallback_ips: vec![],
-            active_address: Default::default(),
-            user: "deploy".into(),
             groups: vec!["servers".into()],
-            priority: false,
-            personal: false,
-            preselect: true,
+            ..Host::for_test("deploy")
         };
         let other = Host {
             user: "admin".into(),
@@ -1543,21 +1498,8 @@ mod tests {
         assert!(!sudo_password_rejected(
             "sudo: user is not allowed to run sudo"
         ));
-        let host = Host {
-            address: "192.0.2.1".into(),
-            fallback_ips: vec![],
-            active_address: Default::default(),
-            user: "admin".into(),
-            groups: vec![],
-            priority: false,
-            personal: false,
-            preselect: true,
-        };
-        let mut credentials = Credentials {
-            shared: Arc::new(Auth::for_test(b"shared")),
-            alternate: HashMap::new(),
-            sudo_alternate: HashMap::new(),
-        };
+        let host = Host::for_test("admin");
+        let mut credentials = test_credentials();
         let ssh_auth = Arc::clone(&credentials.shared);
         let result = prepare_sudo_with(
             &host,

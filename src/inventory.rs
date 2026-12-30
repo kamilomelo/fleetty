@@ -67,6 +67,20 @@ pub(crate) struct Host {
 }
 
 impl Host {
+    #[cfg(test)]
+    pub(crate) fn for_test(user: &str) -> Self {
+        Self {
+            address: "192.0.2.1".into(),
+            fallback_ips: vec![],
+            active_address: Default::default(),
+            user: user.into(),
+            groups: vec![],
+            priority: false,
+            personal: false,
+            preselect: true,
+        }
+    }
+
     pub(crate) fn target(&self) -> String {
         format!("{}@{}", self.user, self.address)
     }

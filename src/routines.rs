@@ -35,6 +35,13 @@ fn start_host_steps(kind: &str, hosts: &[&Host]) -> Steps {
     Steps::start(Style::Dots, &names)
 }
 
+fn advance_host_step(steps: &mut Steps, index: usize) {
+    if index > 0 {
+        io::stdout().flush().expect("failed to flush host output");
+        steps.next();
+    }
+}
+
 fn finish_host_steps(steps: &mut Steps, results: &[(String, ResultKind)]) {
     io::stdout().flush().expect("failed to flush host output");
     if hosts_completed_successfully(results) {
@@ -226,10 +233,7 @@ fn run_reboot(
     let mut ready = Vec::new();
     let mut steps = start_host_steps("reboot preflight", selected);
     for (i, host) in selected.iter().enumerate() {
-        if i > 0 {
-            io::stdout().flush().expect("failed to flush host output");
-            steps.next();
-        }
+        advance_host_step(&mut steps, i);
         match connect_account(host, credentials) {
             Ok((name, auth)) => {
                 println!("Found {name} ({})", host.target());
@@ -313,10 +317,7 @@ fn run_shutdown(
     let mut ready = Vec::new();
     let mut steps = start_host_steps("shutdown preflight", selected);
     for (i, host) in selected.iter().enumerate() {
-        if i > 0 {
-            io::stdout().flush().expect("failed to flush host output");
-            steps.next();
-        }
+        advance_host_step(&mut steps, i);
         match connect_account(host, credentials) {
             Ok((name, auth)) => {
                 println!("Found {name} ({})", host.target());
@@ -380,10 +381,7 @@ fn run_commands(
     let mut results = Vec::new();
     let mut steps = start_host_steps("command", selected);
     for (i, host) in selected.iter().enumerate() {
-        if i > 0 {
-            io::stdout().flush().expect("failed to flush host output");
-            steps.next();
-        }
+        advance_host_step(&mut steps, i);
         let (label, result) = match connect_account(host, credentials) {
             Err(e) => {
                 eprintln!(
@@ -420,10 +418,7 @@ fn check_then_optionally_update(
     let mut ready = Vec::new();
     let mut steps = start_host_steps("check", selected);
     for (i, host) in selected.iter().enumerate() {
-        if i > 0 {
-            io::stdout().flush().expect("failed to flush host output");
-            steps.next();
-        }
+        advance_host_step(&mut steps, i);
         match connect_account(host, credentials) {
             Ok((name, auth)) => {
                 let label = format!("{name} ({})", host.target());
@@ -578,10 +573,7 @@ fn run_updates(
     let mut pending = Vec::new();
     let mut steps = start_host_steps("update", hosts);
     for (i, host) in hosts.iter().enumerate() {
-        if i > 0 {
-            io::stdout().flush().expect("failed to flush host output");
-            steps.next();
-        }
+        advance_host_step(&mut steps, i);
         let (label, outcome, auth) = match connect_account(host, credentials) {
             Ok((name, auth)) => {
                 println!("Found {name} ({})", host.target());
@@ -764,14 +756,9 @@ mod tests {
     #[test]
     fn personal_reboot_choices_only_allow_explicitly_selected_ips() {
         let first = Host {
-            address: "192.0.2.1".into(),
-            fallback_ips: vec![],
-            active_address: Default::default(),
-            user: "owner".into(),
             groups: vec!["laptops_".into()],
-            priority: false,
             personal: true,
-            preselect: true,
+            ..Host::for_test("owner")
         };
         let second = Host {
             address: "192.0.2.2".into(),
@@ -817,14 +804,8 @@ mod tests {
     #[test]
     fn deferred_reboot_checks_even_after_timeout_and_requires_new_boot_id() {
         let host = Host {
-            address: "192.0.2.1".into(),
-            fallback_ips: vec![],
-            active_address: Default::default(),
-            user: "admin".into(),
             groups: vec!["servers".into()],
-            priority: false,
-            personal: false,
-            preselect: true,
+            ..Host::for_test("admin")
         };
         let requested = Instant::now() - REBOOT_TIMEOUT - Duration::from_secs(1);
         assert!(matches!(

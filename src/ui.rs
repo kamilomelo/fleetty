@@ -3,10 +3,9 @@ use crate::{
     kartouche::{self, Stream},
 };
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     env,
     io::{self, IsTerminal, Write},
-    net::IpAddr,
 };
 
 pub(crate) enum Color {
@@ -213,37 +212,20 @@ fn choose_accounts_with_choice<'a>(
     hosts: &[&'a Host],
     mut choose: impl FnMut(&str, &[&Host]) -> Result<AccountChoice, String>,
 ) -> Result<Vec<&'a Host>, String> {
-    let mut by_ip: HashMap<&str, usize> = HashMap::new();
-    let mut machines: Vec<Vec<&Host>> = Vec::new();
-    for host in hosts {
-        if let Some(&index) = by_ip.get(host.address.as_str()) {
-            machines[index].push(host);
-        } else {
-            by_ip.insert(&host.address, machines.len());
-            machines.push(vec![host]);
-        }
-    }
+    // Both selectors and the read-only checks preserve build_hosts' priority/IP order.
     let mut chosen = Vec::new();
-    for accounts in machines {
+    for accounts in hosts.chunk_by(|a, b| a.address == b.address) {
         if accounts.len() == 1 {
             chosen.push(accounts[0]);
             continue;
         }
-        match choose(&accounts[0].address, &accounts)? {
-            AccountChoice::All => chosen.extend(accounts),
+        match choose(&accounts[0].address, accounts)? {
+            AccountChoice::All => chosen.extend_from_slice(accounts),
             AccountChoice::One(index) => {
                 chosen.push(*accounts.get(index).ok_or("invalid account selection")?);
             }
         }
     }
-    chosen.sort_by_cached_key(|host| {
-        (
-            !host.priority,
-            host.address
-                .parse::<IpAddr>()
-                .expect("validated IP address"),
-        )
-    });
     Ok(chosen)
 }
 

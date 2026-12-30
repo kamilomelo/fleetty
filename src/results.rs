@@ -77,22 +77,16 @@ fn unreachable_warning(count: usize) -> String {
 }
 
 pub(crate) fn report_attention(results: &[(String, ResultKind)]) -> Result<(), String> {
-    let unreachable = results
-        .iter()
-        .filter(|(_, result)| matches!(result, ResultKind::Unreachable))
-        .count();
-    let skipped = results
-        .iter()
-        .filter(|(_, result)| matches!(result, ResultKind::Skipped))
-        .count();
-    let pending = results
-        .iter()
-        .filter(|(_, result)| matches!(result, ResultKind::RebootPending))
-        .count();
-    let failed = results
-        .iter()
-        .filter(|(_, result)| matches!(result, ResultKind::Failed | ResultKind::Unknown))
-        .count();
+    let (mut unreachable, mut skipped, mut pending, mut failed) = (0usize, 0usize, 0usize, 0usize);
+    for (_, result) in results {
+        match result {
+            ResultKind::Unreachable => unreachable += 1,
+            ResultKind::Skipped => skipped += 1,
+            ResultKind::RebootPending => pending += 1,
+            ResultKind::Failed | ResultKind::Unknown => failed += 1,
+            ResultKind::Done | ResultKind::Unchanged | ResultKind::Requested => {}
+        }
+    }
     if unreachable > 0 {
         eprintln!(
             "{}",
