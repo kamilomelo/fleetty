@@ -1,3 +1,4 @@
+mod progress;
 use crate::{
     aur::Aur,
     auth::Auth,
@@ -10,6 +11,7 @@ use crate::{
     },
     ui::{ask, confirm_default_yes, interactive, menu_marks, menu_title, pretty_menu},
 };
+use progress::{Dashboard, Progress};
 use std::{
     collections::HashSet,
     io,
@@ -154,13 +156,8 @@ struct OfficialUpdated<'a> {
 }
 
 enum Event<'a> {
-    Progress(&'static str),
     AwaitingAur(OfficialUpdated<'a>),
     Complete(Completion),
-}
-
-fn show_progress(host: &Host, message: &str) {
-    println!("{} {}  {message}", menu_marks().0, host.target());
 }
 
 pub(crate) fn run<'a>(
@@ -170,20 +167,33 @@ pub(crate) fn run<'a>(
     options: Options,
 ) -> Report<'a> {
     menu_title("Batch progress");
+    let dashboard = Dashboard::new(hosts);
+    dashboard.watch(|| run_hosts(hosts, credentials, reboots, options, &dashboard))
+}
+
+fn run_hosts<'a>(
+    hosts: &[&'a Host],
+    credentials: &Credentials,
+    reboots: &HashSet<String>,
+    options: Options,
+    dashboard: &Dashboard<'_>,
+) -> Report<'a> {
     let mut report = Report {
         results: Vec::new(),
         review: Vec::new(),
     };
     let (priority, regular) = hosts.split_at(hosts.partition_point(|host| host.priority));
     for (index, host) in priority.iter().enumerate() {
-        let event = update_host(host, credentials, reboots, options, |message| {
-            show_progress(host, message);
-        });
+        let progress = dashboard.host(index);
+        let event = update_host(host, credentials, reboots, options, progress);
         let result = match event {
-            Event::AwaitingAur(updated) => interactive_aur(updated),
+            Event::AwaitingAur(updated) => interactive_aur(updated, progress),
             Event::Complete(result) => result,
-            Event::Progress(_) => unreachable!(),
         };
+        progress.complete(&result);
+        if result.is_err() {
+            dashboard.stop();
+        }
         if !report.record(host, result) {
             eprintln!("Priority machine needs attention; remaining batch updates did not start.");
             report.results.extend(
@@ -209,9 +219,11 @@ pub(crate) fn run<'a>(
                     let Some(&host) = regular.get(index) else {
                         break;
                     };
-                    let event = update_host(host, credentials, reboots, options, |message| {
-                        let _ = send.send((index, Event::Progress(message)));
-                    });
+                    let progress = dashboard.host(priority.len() + index);
+                    let event = update_host(host, credentials, reboots, options, progress);
+                    if let Event::Complete(result) = &event {
+                        progress.complete(result);
+                    }
                     let _ = send.send((index, event));
                 }
             });
@@ -219,12 +231,17 @@ pub(crate) fn run<'a>(
         drop(send);
         for (index, event) in receive {
             match event {
-                Event::Progress(message) => show_progress(regular[index], message),
-                Event::AwaitingAur(updated) => results[index] = Some(interactive_aur(updated)),
+                Event::AwaitingAur(updated) => {
+                    let progress = dashboard.host(priority.len() + index);
+                    let result = interactive_aur(updated, progress);
+                    progress.complete(&result);
+                    results[index] = Some(result);
+                }
                 Event::Complete(result) => results[index] = Some(result),
             }
         }
     });
+    dashboard.stop();
     for (&host, result) in regular.iter().zip(results) {
         report.record(host, result.expect("worker completed"));
     }
@@ -236,22 +253,23 @@ fn update_host<'a>(
     credentials: &Credentials,
     reboots: &HashSet<String>,
     options: Options,
-    progress: impl Fn(&'static str),
+    progress: Progress<'_>,
 ) -> Event<'a> {
     let updated = (|| -> Result<OfficialUpdated<'_>, Issue> {
-        progress("Checking SSH, clock and package lock");
+        progress.stage("Checking SSH, clock and package lock");
         let auth = credentials.for_host(host);
-        connect_batch(host, &auth).map_err(|err| err.to_string())?;
+        connect_batch(host, &auth, !progress.live()).map_err(|err| err.to_string())?;
         batch_preflight(host, &auth)?;
         let aur = batch_aur(host, &auth)?;
         let before = package_state(host, &auth)?;
         let sudo_auth = credentials.for_sudo(host, &auth);
-        progress("Updating official packages");
+        progress.stage("Updating official packages");
         let command = sudo_command(host, &auth, "sudo -n -- pacman -Syu --noconfirm");
         package_stage(
             command,
             Some(sudo_auth.password()),
             "official package update",
+            progress,
         )?;
         Ok(OfficialUpdated {
             host,
@@ -268,19 +286,21 @@ fn update_host<'a>(
     };
     if let Some(command) = updated.aur.automatic_command() {
         if !options.automatic_aur {
+            progress.stage("Waiting for AUR review");
             return Event::AwaitingAur(updated);
         }
-        progress("Updating AUR packages without review");
+        progress.stage("Updating AUR packages without review");
         let command = format!("sudo -k || exit $?; exec {command} </dev/null");
         if let Err(issue) = package_stage(
             batch_ssh(host, &command, false, &updated.auth),
             None,
             "automatic AUR update",
+            progress,
         ) {
             return Event::Complete(Err(issue));
         }
     } else {
-        progress("AUR not checked: no helper detected");
+        progress.stage("AUR not checked: no helper detected");
         match has_foreign_packages(host, &updated.auth) {
             Ok(false) => {}
             Ok(true) => return Event::Complete(Err(Issue::Failed(
@@ -292,11 +312,18 @@ fn update_host<'a>(
     Event::Complete(finish(updated, progress))
 }
 
-fn interactive_aur(updated: OfficialUpdated<'_>) -> Completion {
+fn interactive_aur(updated: OfficialUpdated<'_>, progress: Progress<'_>) -> Completion {
+    progress.foreground(|| review_aur(&updated))?;
+    finish(updated, progress)
+}
+
+fn review_aur(updated: &OfficialUpdated<'_>) -> Result<(), Issue> {
     let host = updated.host;
-    show_progress(
-        host,
-        &format!("Interactive AUR review ({})", updated.aur.label()),
+    println!(
+        "{} {}  Interactive AUR review ({})",
+        menu_marks().0,
+        host.target(),
+        updated.aur.label()
     );
     if !confirm_default_yes(&format!(
         "{} Review AUR updates on {} now",
@@ -313,7 +340,7 @@ fn interactive_aur(updated: OfficialUpdated<'_>) -> Completion {
     if let Some(issue) = stage_failure(status, "interactive AUR update") {
         return Err(issue);
     }
-    finish(updated, |message| show_progress(host, message))
+    Ok(())
 }
 
 fn sudo_command(host: &Host, auth: &Auth, action: &str) -> Command {
@@ -327,8 +354,13 @@ fn sudo_command(host: &Host, auth: &Auth, action: &str) -> Command {
     batch_ssh(host, &command, false, auth)
 }
 
-fn package_stage(command: Command, password: Option<&[u8]>, label: &str) -> Result<(), Issue> {
-    let output = package_output(command, password)
+fn package_stage(
+    command: Command,
+    password: Option<&[u8]>,
+    label: &str,
+    progress: Progress<'_>,
+) -> Result<(), Issue> {
+    let output = package_output(command, password, |line| progress.package_line(line))
         .map_err(|err| Issue::Uncertain(format!("{label}: {err}")))?;
     let Some(issue) = stage_failure(output.status, label) else {
         return Ok(());
@@ -403,7 +435,7 @@ fn has_foreign_packages(host: &Host, auth: &Auth) -> Result<bool, String> {
     }
 }
 
-fn finish(updated: OfficialUpdated<'_>, progress: impl Fn(&'static str)) -> Completion {
+fn finish(updated: OfficialUpdated<'_>, progress: Progress<'_>) -> Completion {
     let OfficialUpdated {
         host,
         auth,
@@ -412,18 +444,22 @@ fn finish(updated: OfficialUpdated<'_>, progress: impl Fn(&'static str)) -> Comp
         reboot,
         ..
     } = updated;
+    if progress.live() {
+        progress.stage("Checking installed packages");
+    }
     let after = package_state(host, &auth).map_err(Issue::Uncertain)?;
     if after == before {
-        progress("No package changes");
+        progress.stage("No package changes");
         return Ok(ResultKind::Unchanged);
     }
     if !reboot {
-        progress("Updated; leaving machine on");
+        progress.stage("Updated; leaving machine on");
         return Ok(ResultKind::RebootPending);
     }
-    let boot_id = batch_boot_id(host, &auth)?;
+    let read_boot_id = || batch_boot_id(host, &auth, !progress.live());
+    let boot_id = read_boot_id()?;
     let requested = Instant::now();
-    progress("Updated; requesting reboot and verifying");
+    progress.stage("Updated; requesting reboot and verifying");
     let result = bounded_output(
         sudo_command(host, &auth, "sudo -n -- reboot"),
         Some(sudo_auth.password()),
@@ -439,8 +475,8 @@ fn finish(updated: OfficialUpdated<'_>, progress: impl Fn(&'static str)) -> Comp
         }
         Err(err) => return Err(Issue::Uncertain(format!("reboot request: {err}"))),
     }
-    if wait_for_reboot(&boot_id, requested, || batch_boot_id(host, &auth)) {
-        progress("Reboot verified; SSH is available");
+    if wait_for_reboot(&boot_id, requested, read_boot_id) {
+        progress.stage("Reboot verified; SSH is available");
         Ok(ResultKind::Done)
     } else {
         Err(Issue::Uncertain("reboot not verified".into()))

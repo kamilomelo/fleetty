@@ -223,8 +223,8 @@ uses your usual OpenSSH settings.
 
 ## What each routine does
 
-Kartouche prints a banner and append-only host steps with a title and sequential
-counters. It adds blank lines around complete blocks and waits one second after
+Kartouche prints a banner and, outside batch mode, append-only host steps with
+sequential counters. It adds blank lines around complete blocks and waits one second after
 each completed block on a terminal, not after each host step. No delay is added
 to interactive pacman/AUR prompts. Reboot and shutdown requests are still dispatched
 together after preflight. Set `PAUSE_SECONDS` in `src/kartouche.rs` to change the
@@ -283,6 +283,12 @@ hosts) and review reboot permissions. At **Start batch update [Y/n]**, press
 **Enter** to proceed or type `n` to cancel. Priority machines
 run first and must pass, including any reboot verification, before regular
 machines start. Workers take the next machine as they finish.
+
+The live bar counts finished machines, including flagged ones. Each active
+machine shows its current stage, elapsed time in that stage, and the latest
+line received from pacman or the automatic AUR helper. Package tools can
+buffer output or stay quiet between steps. The display pauses during
+foreground AUR review. Small terminals and redirected runs use plain logs.
 
 - Official packages use `pacman -Syu --noconfirm`. Fleetty checks the package
   lock and clock first. Unknown or changed SSH keys, clock repairs, and
@@ -364,6 +370,7 @@ recovery.
 - `src/inventory.rs` and `src/ui.rs` — inventory, selection, and terminal menus.
 - `src/ssh.rs` and `src/auth.rs` — SSH checks, credentials, and local askpass socket.
 - `src/update.rs`, `src/aur.rs`, and `src/results.rs` — updates, AUR choices, and outcomes.
+- `src/batch.rs` and `src/batch/progress.rs` — parallel updates and live terminal progress.
 - `src/kartouche.rs` — locally copied [kartouche](https://github.com/kamilomelo/kartouche)
   Rust template (MIT, [v4 source](https://github.com/kamilomelo/kartouche/blob/40cea4fe3cb120c0a084668c10c5cc6f0df0633b/rust/kartouche.rs));
   prints the gray banner, append-only host steps, and results summary rail,

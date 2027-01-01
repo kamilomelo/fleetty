@@ -182,6 +182,7 @@ fn read_bounded(
     buffer: &mut Vec<u8>,
     limit: usize,
     keep_tail: bool,
+    on_line: &mut impl FnMut(&[u8]),
 ) -> io::Result<bool> {
     let mut chunk = [0u8; 2048];
     match pipe.read(&mut chunk) {
@@ -197,6 +198,19 @@ fn read_bounded(
             }
             let nbytes = n.min(limit);
             buffer.extend_from_slice(&chunk[n - nbytes..n]);
+            // Look only at newly completed lines. The retained tail joins split reads
+            // and bounds the size of even a remote stream without line breaks.
+            if keep_tail
+                && let Some(end) = chunk[..n].iter().rposition(|b| matches!(b, b'\r' | b'\n'))
+            {
+                let end = buffer.len().saturating_sub(n - end - 1);
+                if let Some(line) = buffer[..end]
+                    .rsplit(|b| matches!(b, b'\r' | b'\n'))
+                    .find(|line| !line.trim_ascii().is_empty())
+                {
+                    on_line(line);
+                }
+            }
             Ok(true)
         }
         Err(err)
@@ -224,12 +238,16 @@ fn bounded_output_with(
     timeout: Duration,
     limit: usize,
 ) -> io::Result<Output> {
-    collect_output(command, input, Some(timeout), limit, false)
+    collect_output(command, input, Some(timeout), limit, false, |_| {})
 }
 
-pub(crate) fn package_output(mut command: Command, input: Option<&[u8]>) -> io::Result<Output> {
+pub(crate) fn package_output(
+    mut command: Command,
+    input: Option<&[u8]>,
+    on_line: impl FnMut(&[u8]),
+) -> io::Result<Output> {
     // Long-running package operations retain only the diagnostic tail.
-    collect_output(&mut command, input, None, PROBE_OUTPUT_LIMIT, true)
+    collect_output(&mut command, input, None, PROBE_OUTPUT_LIMIT, true, on_line)
 }
 
 fn collect_output(
@@ -238,6 +256,7 @@ fn collect_output(
     timeout: Option<Duration>,
     limit: usize,
     keep_tail: bool,
+    mut on_line: impl FnMut(&[u8]),
 ) -> io::Result<Output> {
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     if input.is_some() {
@@ -288,10 +307,10 @@ fn collect_output(
                 }
             }
             if out_open {
-                out_open = read_bounded(&mut stdout, &mut out, limit, keep_tail)?;
+                out_open = read_bounded(&mut stdout, &mut out, limit, keep_tail, &mut on_line)?;
             }
             if err_open {
-                err_open = read_bounded(&mut stderr, &mut err, limit, keep_tail)?;
+                err_open = read_bounded(&mut stderr, &mut err, limit, keep_tail, &mut on_line)?;
             }
             if let Some(status) = child.try_wait()?
                 && !out_open
@@ -429,7 +448,7 @@ fn host_key_guidance(
 
 fn connect(host: &Host, auth: &Auth) -> Result<String, ConnectError> {
     let addresses = host.connection_order();
-    connect_with(host, |address| {
+    connect_with(host, true, |address| {
         let attempts = if address == *addresses.last().expect("at least one address") {
             CONNECTION_ATTEMPTS
         } else {
@@ -441,8 +460,12 @@ fn connect(host: &Host, auth: &Auth) -> Result<String, ConnectError> {
     })
 }
 
-pub(crate) fn connect_batch(host: &Host, auth: &Auth) -> Result<String, ConnectError> {
-    connect_with(host, |address| {
+pub(crate) fn connect_batch(
+    host: &Host,
+    auth: &Auth,
+    announce: bool,
+) -> Result<String, ConnectError> {
+    connect_with(host, announce, |address| {
         connect_at(host, auth, address, 1, || {
             bounded_output(
                 batch_ssh_at(host, "cat /proc/sys/kernel/hostname", false, auth, address),
@@ -454,6 +477,7 @@ pub(crate) fn connect_batch(host: &Host, auth: &Auth) -> Result<String, ConnectE
 
 fn connect_with(
     host: &Host,
+    announce: bool,
     mut try_address: impl FnMut(&str) -> Result<String, ConnectError>,
 ) -> Result<String, ConnectError> {
     let mut last_error = None;
@@ -461,7 +485,7 @@ fn connect_with(
         match try_address(address) {
             Ok(name) => {
                 host.set_dial_address(address);
-                if address != host.address {
+                if announce && address != host.address {
                     println!("{}: reachable via fallback {address}", host.target());
                 }
                 return Ok(name);
@@ -747,16 +771,21 @@ fn prepare_sudo_with(
 }
 
 pub(crate) fn boot_id(host: &Host, auth: &Auth) -> Result<String, String> {
-    read_boot_id(host, auth, SshPolicy::Configured)
+    read_boot_id(host, auth, SshPolicy::Configured, true)
 }
 
-pub(crate) fn batch_boot_id(host: &Host, auth: &Auth) -> Result<String, String> {
-    read_boot_id(host, auth, SshPolicy::Batch)
+pub(crate) fn batch_boot_id(host: &Host, auth: &Auth, announce: bool) -> Result<String, String> {
+    read_boot_id(host, auth, SshPolicy::Batch, announce)
 }
 
-fn read_boot_id(host: &Host, auth: &Auth, policy: SshPolicy) -> Result<String, String> {
+fn read_boot_id(
+    host: &Host,
+    auth: &Auth,
+    policy: SshPolicy,
+    announce: bool,
+) -> Result<String, String> {
     const READ_ID: &str = "cat /proc/sys/kernel/random/boot_id";
-    boot_id_with(host, auth.known_hosts(), |address| {
+    boot_id_with(host, auth.known_hosts(), announce, |address| {
         bounded_output(
             ssh_with_policy(host, READ_ID, false, auth, address, policy),
             None,
@@ -767,6 +796,7 @@ fn read_boot_id(host: &Host, auth: &Auth, policy: SshPolicy) -> Result<String, S
 fn boot_id_with(
     host: &Host,
     known_hosts: Option<&Path>,
+    announce: bool,
     mut read: impl FnMut(&str) -> io::Result<Output>,
 ) -> Result<String, String> {
     for address in host.connection_order() {
@@ -780,7 +810,7 @@ fn boot_id_with(
             if id.is_empty() {
                 return Err("could not read boot ID".into());
             }
-            if address != host.dial_address() {
+            if announce && address != host.dial_address() {
                 println!("{}: SSH now reachable via {address}", host.target());
             }
             host.set_dial_address(address);
@@ -1159,7 +1189,7 @@ mod tests {
         let host = multi_ip_host();
         let mut tried = Vec::new();
         assert_eq!(
-            connect_with(&host, |ip| {
+            connect_with(&host, true, |ip| {
                 tried.push(ip.to_owned());
                 if ip == "192.0.2.1" {
                     Err(ConnectError {
@@ -1188,7 +1218,7 @@ mod tests {
         host.set_dial_address("192.0.2.1");
         for message in ["Permission denied", "Host key verification failed"] {
             let mut tried = Vec::new();
-            let error = connect_with(&host, |ip| {
+            let error = connect_with(&host, true, |ip| {
                 tried.push(ip.to_owned());
                 Err(ConnectError {
                     kind: ResultKind::Failed,
@@ -1207,7 +1237,7 @@ mod tests {
     fn boot_id_falls_back_after_a_nic_goes_down_but_not_on_key_failure() {
         let host = multi_ip_host();
         let mut tried = Vec::new();
-        let id = boot_id_with(&host, None, |ip| {
+        let id = boot_id_with(&host, None, true, |ip| {
             tried.push(ip.to_owned());
             Ok(if ip == "192.0.2.1" {
                 Output {
@@ -1230,7 +1260,7 @@ mod tests {
 
         host.set_dial_address("192.0.2.1");
         let mut tried = Vec::new();
-        let error = boot_id_with(&host, None, |ip| {
+        let error = boot_id_with(&host, None, true, |ip| {
             tried.push(ip.to_owned());
             Ok(Output {
                 status: ExitStatus::from_raw(255 << 8),
@@ -1593,6 +1623,24 @@ mod tests {
     }
 
     #[test]
+    fn package_progress_joins_split_lines_and_keeps_diagnostic_bytes() {
+        let mut tail = Vec::new();
+        let mut lines = Vec::new();
+        for mut chunk in [
+            b"downloading\r(1/".as_slice(),
+            b"3) upgrading linux\n\n",
+            b"partial",
+        ] {
+            read_bounded(&mut chunk, &mut tail, 128, true, &mut |line| {
+                lines.push(line.to_vec())
+            })
+            .unwrap();
+        }
+        assert_eq!(lines, [b"downloading".as_slice(), b"(1/3) upgrading linux"]);
+        assert_eq!(tail, b"downloading\r(1/3) upgrading linux\n\npartial");
+    }
+
+    #[test]
     fn package_output_drains_large_streams_and_keeps_the_diagnostic_tail() {
         let mut command = Command::new("sh");
         command.args([
@@ -1601,7 +1649,7 @@ mod tests {
              printf '0123456789'; printf '9876543210' >&2; i=$((i+1)); done; \
              printf 'done'; printf 'error detail' >&2",
         ]);
-        let output = package_output(command, None).unwrap();
+        let output = package_output(command, None, |_| {}).unwrap();
         assert!(output.status.success());
         assert_eq!(output.stdout.len(), PROBE_OUTPUT_LIMIT);
         assert_eq!(output.stderr.len(), PROBE_OUTPUT_LIMIT);

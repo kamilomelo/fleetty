@@ -76,7 +76,9 @@ defaults, see [selection presets](docs/usage.md#selection-presets).
 - Updates require `sudo` and use `pacman` plus `paru` or `yay` when available.
   Review reboot permissions before starting.
 - Choose [Update (batch)](docs/usage.md#batch-updates) to update multiple
-  machines in parallel with optional interactive AUR review.
+  machines in parallel with optional interactive AUR review. The live bar
+  shows the percentage of machines finished, including flagged ones. Each
+  active machine shows its stage, elapsed time, and latest package output.
 
 [Example inventory](inventory.example.toml) · [Usage guide](docs/usage.md)
 
